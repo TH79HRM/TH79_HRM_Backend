@@ -83,9 +83,9 @@ async function resolveLeavePricing({ kind, leaveType, employee, totalDays, start
     if (bal.remaining_annual >= totalDays) {
       return { isPaid: 1, leaveName: leaveType.leave_name };
     }
-    return { isPaid: 0, leaveName: `${leaveType.leave_name} (Vượt quỹ phép)` };
+    return { isPaid: 0, leaveName: 'Nghỉ không phép (không lương)' };
   }
-  return { isPaid: 0, leaveName: leaveType?.leave_name || 'Nghỉ không lương' };
+  return { isPaid: 0, leaveName: leaveType?.leave_name || 'Nghỉ không phép (không lương)' };
 }
 
 router.post('/requests', async (req, res, next) => {
@@ -172,18 +172,40 @@ router.post('/requests/:id/review', anyPermission('attendance.manage', 'employee
     if (!existing) return res.status(404).json({ message: 'Đơn không tồn tại hoặc đã được xử lý.' });
 
     const status = req.body.status;
-    await LeaveRequests.updateOne({ _id: existing._id }, {
-      $set: {
-        status,
-        reviewed_by: req.auth?.user?.id || null,
-        reviewed_at: new Date(),
-        review_note: req.body.review_note || null,
-        updated_at: new Date()
+    let approvedRow = existing;
+    const reviewPatch = {
+      status,
+      reviewed_by: req.auth?.user?.id || null,
+      reviewed_at: new Date(),
+      review_note: req.body.review_note || null,
+      updated_at: new Date()
+    };
+
+    if (status === 'approved' && existing.request_kind !== 'overtime') {
+      const [employee, rawTypes] = await Promise.all([
+        Employees.findOne({ id: { $in: idVariants(existing.employee_id) }, deleted_at: null }).lean(),
+        LeaveTypes.find({}).lean()
+      ]);
+      const types = hydrateLegacyIds('leave_types', rawTypes);
+      const leaveType = types.find(t => Number(t.id) === Number(existing.leave_type_id));
+      if (employee) {
+        const { isPaid, leaveName } = await resolveLeavePricing({
+          kind: existing.request_kind || 'leave',
+          leaveType,
+          employee,
+          totalDays: Number(existing.total_days || 1),
+          startDate: String(existing.start_date || '')
+        });
+        reviewPatch.is_paid = isPaid;
+        reviewPatch.leave_name = leaveName;
+        approvedRow = { ...existing, ...reviewPatch };
       }
-    });
+    }
+
+    await LeaveRequests.updateOne({ _id: existing._id }, { $set: reviewPatch });
 
     if (status === 'approved') {
-      await syncApprovedPaidLeaveToAttendance(existing, req.auth?.user?.id || null);
+      await syncApprovedPaidLeaveToAttendance(approvedRow, req.auth?.user?.id || null);
     }
 
     await audit(req, {

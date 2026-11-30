@@ -14,6 +14,7 @@ import { audit } from '../services/auditService.js';
 import { escapeRegex } from '../utils/normalize.js';
 import { idVariants } from '../utils/legacyId.js';
 import { hydrateLegacyId, hydrateLegacyIds } from '../utils/legacySeedIdentity.js';
+import { isRoleEnabled, roleLabel, roleLookupFilter } from '../utils/roleIdentity.js';
 import { ensureOrganizationIds } from '../services/organizationService.js';
 import { assertValid, isValidEmail, isValidNumber } from '../utils/validation.js';
 
@@ -120,8 +121,19 @@ async function validateUserPayload({ username, email, password, status, employee
   if (role_ids !== undefined) {
     assertValid(Array.isArray(role_ids) && role_ids.every(id => isValidNumber(id, { min: 1, integer: true })), 'Danh sách vai trò không hợp lệ.');
     if (role_ids.length) {
-      const roles = await Roles.find({ id: { $in: role_ids.map(Number) } }).select({ id: 1 }).lean();
-      assertValid(roles.length === new Set(role_ids.map(Number)).size, 'Có vai trò không tồn tại hoặc bị chọn lặp.');
+      const requestedIds = role_ids.map(Number);
+      const uniqueIds = [...new Set(requestedIds)];
+      assertValid(uniqueIds.length === requestedIds.length, 'Danh sách vai trò có ID bị chọn lặp.');
+      const rawRoles = await Roles.find(roleLookupFilter(uniqueIds))
+        .select({ id: 1, role_code: 1, role_name: 1, is_active: 1, status: 1 }).lean();
+      const roles = hydrateLegacyIds('roles', rawRoles);
+      const roleById = new Map(roles.map(role => [Number(role.id), role]));
+      const missingIds = uniqueIds.filter(id => !roleById.has(id));
+      assertValid(!missingIds.length,
+        `Vai trò ${missingIds.map(id => roleLabel(null, id)).join(', ')} không tồn tại.`);
+      const disabledRoles = uniqueIds.map(id => roleById.get(id)).filter(role => !isRoleEnabled(role));
+      assertValid(!disabledRoles.length,
+        `Vai trò ${disabledRoles.map(role => roleLabel(role, role.id)).join(', ')} đã bị vô hiệu hóa.`);
     }
   }
 }

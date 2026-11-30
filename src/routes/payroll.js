@@ -241,35 +241,58 @@ router.put('/periods/:periodId/items/:itemId', can('payroll.manage'), async (req
   } catch (error) { next(error); }
 });
 
+async function getCompanyInfo() {
+  const company = await Companies.findOne({ $or: [{ id: 1 }, { company_id: 1 }] }).lean() || await Companies.findOne({}).lean() || {};
+  return {
+    company_name: company.company_name || company.name || 'CÔNG TY TNHH ĐẦU TƯ T&H 79',
+    tax_code: company.tax_code || company.mst || '0319573421',
+    address: company.address || '33 Đường A8, P. Bình Tân, TP.HCM',
+    phone: company.phone || '',
+    email: company.email || '',
+    website: company.website || 'daututh79.com'
+  };
+}
+
 router.get('/periods/:periodId/items/:itemId/payslip', can('payroll.view'), async (req, res, next) => {
   try {
     const period = await findPeriod(req.params.periodId);
     if (!period) return res.status(404).json({ message: 'Không tìm thấy kỳ lương.' });
     const item = await findItem(req.params.itemId, period.id);
     if (!item) return res.status(404).json({ message: 'Không tìm thấy phiếu lương.' });
-    const employee = await employeeById(item.employee_id);
-    const company = await Companies.findOne({ $or: [{ id: 1 }, { company_id: 1 }] }).lean() || await Companies.findOne({}).lean() || {};
+    const [employee, company] = await Promise.all([employeeById(item.employee_id), getCompanyInfo()]);
     res.json({
       period,
       item: { ...item, manage_id: item._id?.toString?.() },
       employee,
-      company: {
-        company_name: company.company_name || company.name || 'CÔNG TY TNHH ĐẦU TƯ T&H 79',
-        tax_code: company.tax_code || company.mst || '0319573421',
-        address: company.address || '33 Đường A8, P. Bình Tân, TP.HCM',
-        phone: company.phone || '',
-        email: company.email || '',
-        website: company.website || 'daututh79.com'
-      }
+      company
     });
   } catch (error) { next(error); }
 });
 
 router.get('/my', async (req, res, next) => {
   try {
-    if (!req.auth.user.employee_id) return res.json({ items: [] });
+    if (!req.auth.user.employee_id) return res.json({ items: [], company: await getCompanyInfo() });
     const items = await PayrollItems.find({ employee_id: { $in: idVariants(req.auth.user.employee_id) } }).sort({ id: -1 }).lean();
-    res.json({ items });
+    const periodIds = [...new Set(items.map(x => Number(x.payroll_period_id)).filter(Number.isFinite))];
+    const [periods, company] = await Promise.all([
+      periodIds.length ? PayrollPeriods.find({ id: { $in: periodIds.flatMap(idVariants) } }).lean() : [],
+      getCompanyInfo()
+    ]);
+    const periodMap = new Map(periods.map(p => [Number(p.id), p]));
+    res.json({
+      company,
+      items: items.map(item => {
+        const period = periodMap.get(Number(item.payroll_period_id)) || null;
+        return {
+          ...item,
+          salary_name: period?.salary_name || null,
+          salary_month: period?.salary_month || null,
+          salary_year: period?.salary_year || null,
+          period_status: period?.status || null,
+          period
+        };
+      })
+    });
   } catch (error) { next(error); }
 });
 

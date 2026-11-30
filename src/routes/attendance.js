@@ -23,6 +23,7 @@ import {
   buildQrPayload,
   enrollEmployeeBiometric,
   ensureAttendanceDefaults,
+  ensureYearHolidays,
   getActiveEmployeesEnriched,
   getBiometricMap,
   getEmployeeLeaveBalance,
@@ -282,7 +283,10 @@ router.delete('/shifts/:id', can('attendance.manage'), async (req, res, next) =>
 router.get('/holidays', can('attendance.view'), async (req, res, next) => {
   try {
     await ensureAttendanceDefaults();
-    const items = await PublicHolidays.find({}).sort({ holiday_date: 1 }).lean();
+    const targetYear = req.query.year ? Number(req.query.year) : null;
+    if (targetYear) await ensureYearHolidays(targetYear);
+    const filter = targetYear ? { holiday_date: { $gte: `${targetYear}-01-01`, $lte: `${targetYear}-12-31` } } : {};
+    const items = await PublicHolidays.find(filter).sort({ holiday_date: 1 }).lean();
     res.json({ items });
   } catch (error) { next(error); }
 });
@@ -411,23 +415,17 @@ router.post('/scan', async (req, res, next) => {
       assertValid(await WorkShifts.findOne({ id: { $in: idVariants(shift_id) }, status: 'active' }).lean(), 'Không tìm thấy ca làm việc đang hoạt động.');
     }
 
-    // Only accounts with attendance.manage (or Super Admin) can punch attendance for other employees.
-    // Regular employees can only check in/out for their own linked employee_id regardless of scan method.
-    const canCheckInOthers = Boolean(
+    // Only Super Admin or managers with attendance.manage permission can punch attendance.
+    // Regular employees are not allowed to clock in/out by themselves.
+    const canManageAttendance = Boolean(
       req.auth?.isSuperAdmin ||
       req.auth?.permissions?.includes('*') ||
       req.auth?.permissions?.includes('attendance.manage')
     );
-    const ownEmployeeId = req.auth?.user?.employee_id ? Number(req.auth.user.employee_id) : null;
-    if (!canCheckInOthers) {
-      if (!ownEmployeeId) {
-        return res.status(403).json({ message: 'Tài khoản chưa được liên kết hồ sơ nhân viên để tự chấm công.' });
-      }
-      if (employee_id !== undefined && employee_id !== null && employee_id !== '' && Number(employee_id) !== ownEmployeeId) {
-        return res.status(403).json({ message: 'Bạn chỉ được phép chấm công cho chính mình. Chỉ tài khoản được phân quyền quản lý mới có thể chấm công cho người khác.' });
-      }
+    if (!canManageAttendance) {
+      return res.status(403).json({ message: 'Nhân viên không được tự chấm công. Chỉ Super Admin hoặc quản lý được phân quyền mới được phép chấm công.' });
     }
-    const targetEmployeeId = !canCheckInOthers ? ownEmployeeId : employee_id;
+    const targetEmployeeId = employee_id;
 
     const identified = await verifyAndIdentify({
       method,
@@ -438,10 +436,6 @@ router.post('/scan', async (req, res, next) => {
       credential_id,
       pin_code
     });
-
-    if (!canCheckInOthers && Number(identified.employee?.id) !== ownEmployeeId) {
-      return res.status(403).json({ message: 'Mã định danh hoặc sinh trắc học không khớp với tài khoản đang đăng nhập. Bạn không thể chấm công thay người khác.' });
-    }
 
     const result = await recordAttendancePunch({
       employee: identified.employee,
@@ -842,14 +836,15 @@ router.get('/my', async (req, res, next) => {
     const year = Number(req.query.year || vn.year);
     const prefix = `${year}-${String(month).padStart(2, '0')}`;
 
-    const [employee, records, todayRecord, biometric, adjustments, leaveBalance, shifts] = await Promise.all([
+    const [employee, records, todayRecord, biometric, adjustments, leaveBalance, shifts, ts] = await Promise.all([
       employeeById(empId),
       AttendanceRecords.find({ employee_id: { $in: idVariants(empId) }, work_date: { $gte: `${prefix}-01`, $lte: `${prefix}-31` } }).sort({ work_date: -1 }).lean(),
       AttendanceRecords.findOne({ employee_id: { $in: idVariants(empId) }, work_date: vn.dateStr }).lean(),
       EmployeeBiometrics.findOne({ employee_id: { $in: idVariants(empId) } }).lean(),
       AttendanceAdjustments.find({ employee_id: { $in: idVariants(empId) } }).sort({ id: -1 }).lean(),
       getEmployeeLeaveBalance(empId, year),
-      WorkShifts.find({ status: 'active' }).sort({ id: 1 }).lean()
+      WorkShifts.find({ status: 'active' }).sort({ id: 1 }).lean(),
+      buildMonthlyTimesheet({ month, year, employee_id: empId })
     ]);
 
     res.json({
@@ -859,6 +854,9 @@ router.get('/my', async (req, res, next) => {
       employee,
       todayRecord,
       records,
+      timesheet: ts?.items?.[0] || null,
+      daysInMonth: ts?.daysInMonth || new Date(year, month, 0).getDate(),
+      standardWorkDays: ts?.standardWorkDays || 26,
       biometric: biometric ? {
         ...biometric,
         badge_code: biometric.badge_code || buildBadgeCode(employee),

@@ -86,58 +86,139 @@ const DEFAULT_LEAVE_TYPES = [
   { leave_code: 'MATERNITY', leave_name: 'Nghỉ thai sản', is_paid: 0, annual_quota: null, status: 'active' }
 ];
 
+const LUNAR_HOLIDAYS_BY_YEAR = {
+  2026: [
+    { holiday_date: '2026-04-26', holiday_name: 'Giỗ Tổ Hùng Vương (10/3 Âm lịch)', is_paid: 1 },
+    { holiday_date: '2026-04-27', holiday_name: 'Nghỉ bù Giỗ Tổ Hùng Vương', is_paid: 1 }
+  ],
+  2027: [
+    { holiday_date: '2027-02-05', holiday_name: 'Nghỉ Tết Nguyên Đán (29 Tết)', is_paid: 1 },
+    { holiday_date: '2027-02-06', holiday_name: 'Mùng 1 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2027-02-07', holiday_name: 'Mùng 2 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2027-02-08', holiday_name: 'Mùng 3 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2027-02-09', holiday_name: 'Mùng 4 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2027-02-10', holiday_name: 'Nghỉ bù Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2027-04-16', holiday_name: 'Giỗ Tổ Hùng Vương (10/3 Âm lịch)', is_paid: 1 }
+  ],
+  2028: [
+    { holiday_date: '2028-01-25', holiday_name: 'Nghỉ Tết Nguyên Đán (30 Tết)', is_paid: 1 },
+    { holiday_date: '2028-01-26', holiday_name: 'Mùng 1 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2028-01-27', holiday_name: 'Mùng 2 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2028-01-28', holiday_name: 'Mùng 3 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2028-01-29', holiday_name: 'Mùng 4 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2028-04-04', holiday_name: 'Giỗ Tổ Hùng Vương (10/3 Âm lịch)', is_paid: 1 }
+  ],
+  2029: [
+    { holiday_date: '2029-02-12', holiday_name: 'Nghỉ Tết Nguyên Đán (29 Tết)', is_paid: 1 },
+    { holiday_date: '2029-02-13', holiday_name: 'Mùng 1 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2029-02-14', holiday_name: 'Mùng 2 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2029-02-15', holiday_name: 'Mùng 3 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2029-02-16', holiday_name: 'Mùng 4 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2029-04-23', holiday_name: 'Giỗ Tổ Hùng Vương (10/3 Âm lịch)', is_paid: 1 }
+  ],
+  2030: [
+    { holiday_date: '2030-02-02', holiday_name: 'Nghỉ Tết Nguyên Đán (30 Tết)', is_paid: 1 },
+    { holiday_date: '2030-02-03', holiday_name: 'Mùng 1 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2030-02-04', holiday_name: 'Mùng 2 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2030-02-05', holiday_name: 'Mùng 3 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2030-02-06', holiday_name: 'Mùng 4 Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2030-02-07', holiday_name: 'Nghỉ bù Tết Nguyên Đán', is_paid: 1 },
+    { holiday_date: '2030-04-12', holiday_name: 'Giỗ Tổ Hùng Vương (10/3 Âm lịch)', is_paid: 1 }
+  ]
+};
+
+function buildDefaultHolidaysForYear(year) {
+  const yr = Number(year);
+  const fixed = [
+    { holiday_date: `${yr}-01-01`, holiday_name: 'Tết Dương lịch', is_paid: 1 },
+    { holiday_date: `${yr}-04-30`, holiday_name: 'Ngày Giải phóng miền Nam', is_paid: 1 },
+    { holiday_date: `${yr}-05-01`, holiday_name: 'Ngày Quốc tế Lao động', is_paid: 1 },
+    { holiday_date: `${yr}-09-02`, holiday_name: 'Ngày Quốc khánh', is_paid: 1 },
+    { holiday_date: `${yr}-09-03`, holiday_name: 'Nghỉ Quốc khánh (liền kề)', is_paid: 1 }
+  ];
+  const lunar = LUNAR_HOLIDAYS_BY_YEAR[yr] || [];
+  return [...fixed, ...lunar].sort((a, b) => a.holiday_date.localeCompare(b.holiday_date));
+}
+
+const ensuredHolidayYears = new Set();
+const ensuringHolidayYears = new Map();
+
+export async function ensureYearHolidays(year) {
+  const yr = Number(year);
+  if (!Number.isSafeInteger(yr) || yr < 2000 || yr > 2100) return;
+  if (ensuredHolidayYears.has(yr)) return;
+  if (ensuringHolidayYears.has(yr)) return ensuringHolidayYears.get(yr);
+
+  const task = (async () => {
+    const existingCount = await PublicHolidays.countDocuments({
+      holiday_date: { $gte: `${yr}-01-01`, $lte: `${yr}-12-31` }
+    });
+    if (existingCount === 0) {
+      for (const h of buildDefaultHolidaysForYear(yr)) {
+        const dup = await PublicHolidays.findOne({ holiday_date: h.holiday_date }).lean();
+        if (!dup) {
+          await PublicHolidays.create({
+            id: await nextId('public_holidays'),
+            company_id: 1,
+            ...h,
+            created_at: new Date()
+          });
+        }
+      }
+    }
+    ensuredHolidayYears.add(yr);
+  })().finally(() => {
+    ensuringHolidayYears.delete(yr);
+  });
+
+  ensuringHolidayYears.set(yr, task);
+  return task;
+}
+
 let defaultsReadyPromise = null;
 export async function ensureAttendanceDefaults() {
-  if (defaultsReadyPromise) return defaultsReadyPromise;
-  defaultsReadyPromise = (async () => {
-    const [shiftCount, leaveCount, holidayCount] = await Promise.all([
-      WorkShifts.countDocuments({}),
-      LeaveTypes.countDocuments({}),
-      PublicHolidays.countDocuments({})
-    ]);
+  if (!defaultsReadyPromise) {
+    defaultsReadyPromise = (async () => {
+      const [shiftCount, leaveCount] = await Promise.all([
+        WorkShifts.countDocuments({}),
+        LeaveTypes.countDocuments({})
+      ]);
 
-    if (shiftCount === 0) {
-      for (const s of DEFAULT_SHIFTS) {
-        await WorkShifts.create({ id: await nextId('work_shifts'), company_id: 1, ...s, created_at: new Date(), updated_at: new Date() });
-      }
-    } else {
-      await WorkShifts.updateMany({ grace_minutes: { $gt: 10 } }, { $set: { grace_minutes: 10, updated_at: new Date() } });
-    }
-
-    if (leaveCount === 0) {
-      for (const lt of DEFAULT_LEAVE_TYPES) {
-        await LeaveTypes.create({ id: await nextId('leave_types'), company_id: 1, ...lt, created_at: new Date(), updated_at: new Date() });
-      }
-    } else {
-      const existingTypes = await LeaveTypes.find({}).lean();
-      for (const lt of existingTypes) {
-        if (lt.id === undefined || lt.id === null) {
-          await LeaveTypes.updateOne({ _id: lt._id }, { $set: { id: await nextId('leave_types') } });
+      if (shiftCount === 0) {
+        for (const s of DEFAULT_SHIFTS) {
+          await WorkShifts.create({ id: await nextId('work_shifts'), company_id: 1, ...s, created_at: new Date(), updated_at: new Date() });
         }
-        if (lt.leave_code === 'SICK' && Number(lt.is_paid ?? 0) === 0) {
-          await LeaveTypes.updateOne({ _id: lt._id }, { $set: { is_paid: 1, updated_at: new Date() } });
+      } else {
+        await WorkShifts.updateMany({ grace_minutes: { $gt: 10 } }, { $set: { grace_minutes: 10, updated_at: new Date() } });
+      }
+
+      if (leaveCount === 0) {
+        for (const lt of DEFAULT_LEAVE_TYPES) {
+          await LeaveTypes.create({ id: await nextId('leave_types'), company_id: 1, ...lt, created_at: new Date(), updated_at: new Date() });
+        }
+      } else {
+        const existingTypes = await LeaveTypes.find({}).lean();
+        for (const lt of existingTypes) {
+          if (lt.id === undefined || lt.id === null) {
+            await LeaveTypes.updateOne({ _id: lt._id }, { $set: { id: await nextId('leave_types') } });
+          }
+          if (lt.leave_code === 'SICK' && Number(lt.is_paid ?? 0) === 0) {
+            await LeaveTypes.updateOne({ _id: lt._id }, { $set: { is_paid: 1, updated_at: new Date() } });
+          }
         }
       }
-    }
+    })().catch(err => {
+      defaultsReadyPromise = null;
+      throw err;
+    });
+  }
 
-    if (holidayCount === 0) {
-      const yr = vnNowParts().year;
-      const defaults = [
-        { holiday_date: `${yr}-01-01`, holiday_name: 'Tết Dương lịch', is_paid: 1 },
-        { holiday_date: `${yr}-04-30`, holiday_name: 'Ngày Giải phóng miền Nam', is_paid: 1 },
-        { holiday_date: `${yr}-05-01`, holiday_name: 'Ngày Quốc tế Lao động', is_paid: 1 },
-        { holiday_date: `${yr}-09-02`, holiday_name: 'Ngày Quốc khánh', is_paid: 1 },
-        { holiday_date: `${yr}-09-03`, holiday_name: 'Nghỉ Quốc khánh (liền kề)', is_paid: 1 }
-      ];
-      for (const h of defaults) {
-        await PublicHolidays.create({ id: await nextId('public_holidays'), company_id: 1, ...h, created_at: new Date() });
-      }
-    }
-  })().catch(err => {
-    defaultsReadyPromise = null;
-    throw err;
-  });
-  return defaultsReadyPromise;
+  await defaultsReadyPromise;
+  const currentYear = vnNowParts().year;
+  await Promise.all([
+    ensureYearHolidays(currentYear),
+    ensureYearHolidays(currentYear + 1)
+  ]);
 }
 
 export function buildBadgeCode(employee) {
@@ -560,16 +641,18 @@ export async function recordAttendancePunch({
   return { action: 'check_out', record: updated, shift, employee, confidence };
 }
 
-export async function buildMonthlyTimesheet({ month, year, branch_id = '', department_id = '', q = '' }) {
+export async function buildMonthlyTimesheet({ month, year, branch_id = '', department_id = '', employee_id = '', q = '' }) {
   await ensureAttendanceDefaults();
   const m = Math.max(1, Math.min(12, Number(month || vnNowParts().month)));
   const y = Number(year || vnNowParts().year);
+  await ensureYearHolidays(y);
   const daysInMonth = new Date(y, m, 0).getDate();
   const prefix = `${y}-${String(m).padStart(2, '0')}`;
   const startDateStr = `${prefix}-01`;
   const endDateStr = `${prefix}-${String(daysInMonth).padStart(2, '0')}`;
 
   let employees = await getActiveEmployeesEnriched();
+  if (employee_id) employees = employees.filter(e => Number(e.id) === Number(employee_id));
   if (branch_id) employees = employees.filter(e => Number(e.branch_id) === Number(branch_id));
   if (department_id) employees = employees.filter(e => Number(e.department_id) === Number(department_id));
   if (q) {
@@ -603,6 +686,7 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
 
   const leaveTypeMap = new Map(hydrateLegacyIds('leave_types', leaveTypes).map(t => [Number(t.id), t]));
   const holidayMap = new Map(holidays.map(h => [h.holiday_date, h]));
+  const todayStr = vnNowParts().dateStr;
 
   // Count working weekdays (Mon-Sat excluding Sunday; Vietnam standard 26 days)
   let standardWorkDays = 0;
@@ -616,6 +700,7 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
     const empRecords = records.filter(r => Number(r.employee_id) === empId);
     const recByDate = new Map(empRecords.map(r => [r.work_date, r]));
     const empLeaves = approvedLeaves.filter(l => Number(l.employee_id) === empId);
+    const joinDateStr = emp.join_date ? vnNowParts(emp.join_date).dateStr : null;
 
     const days = {};
     let presentDays = 0;
@@ -677,16 +762,23 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
         days[d] = { type: 'holiday', label: holiday.holiday_name, unit: 1 };
       } else if (leave && dow !== 0) {
         const lt = leaveTypeMap.get(Number(leave.leave_type_id));
-        const isPaid = Number(lt?.is_paid ?? leave.is_paid ?? 0) === 1;
+        const rawPaid = (leave.is_paid !== undefined && leave.is_paid !== null) ? leave.is_paid : (lt?.is_paid ?? 0);
+        const isPaid = rawPaid === true || Number(rawPaid) === 1;
         if (isPaid) {
           paidLeaveDays++;
           totalWorkUnits += 1;
         } else {
           unpaidLeaveDays++;
         }
-        days[d] = { type: isPaid ? 'paid_leave' : 'unpaid_leave', label: lt?.leave_name || 'Nghỉ phép', unit: isPaid ? 1 : 0 };
+        const label = isPaid
+          ? (leave.leave_name || lt?.leave_name || 'Nghỉ phép')
+          : (leave.leave_name || 'Nghỉ không phép (không lương)');
+        days[d] = { type: isPaid ? 'paid_leave' : 'unpaid_leave', label, unit: isPaid ? 1 : 0 };
       } else if (dow === 0) {
         days[d] = { type: 'weekend', unit: 0 };
+      } else if (dateStr < todayStr && (!joinDateStr || dateStr >= joinDateStr)) {
+        unpaidLeaveDays++;
+        days[d] = { type: 'unpaid_leave', label: 'Nghỉ không phép (không lương)', unit: 0 };
       } else {
         days[d] = { type: 'empty', unit: 0 };
       }
@@ -782,7 +874,9 @@ export async function syncApprovedLeaveToAttendance(leaveRequest, reviewerUserId
   const end = new Date(`${endStr}T00:00:00Z`);
   if (!empId || Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end < start) return 0;
 
-  const leaveLabel = lt?.leave_name || leaveRequest.leave_name || (isPaid ? 'Nghỉ phép hưởng lương' : 'Nghỉ không lương');
+  const leaveLabel = isPaid
+    ? (leaveRequest.leave_name || lt?.leave_name || 'Nghỉ phép hưởng lương')
+    : (leaveRequest.leave_name || 'Nghỉ không phép (không lương)');
   let synced = 0;
 
   for (let cur = new Date(start); cur <= end; cur.setUTCDate(cur.getUTCDate() + 1)) {
