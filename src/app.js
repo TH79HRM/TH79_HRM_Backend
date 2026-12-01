@@ -4,9 +4,9 @@ import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import compression from 'compression';
 import morgan from 'morgan';
-import rateLimit from 'express-rate-limit';
 import { env } from './config/env.js';
 import { requireAuth } from './middleware/auth.js';
+import { apiRateLimiter, authRateLimiter, loginRateLimiter } from './middleware/rateLimit.js';
 import authRoutes from './routes/auth.js';
 import dashboardRoutes from './routes/dashboard.js';
 import employeeRoutes from './routes/employees.js';
@@ -42,6 +42,8 @@ const corsOptions = {
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(cors(corsOptions));
 app.options(/.*/, cors(corsOptions));
+app.use('/api', apiRateLimiter);
+app.use('/api/auth/login', loginRateLimiter);
 app.use(compression());
 app.use(cookieParser());
 app.use(express.json({ limit: '5mb' }));
@@ -63,7 +65,7 @@ app.get('/api/health', (req, res) => res.json({
   storage: { provider: 'cloudinary', configured: env.cloudinaryConfigured }
 }));
 
-app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 120 }), authRoutes);
+app.use('/api/auth', authRateLimiter, authRoutes);
 app.use('/api', requireAuth, (req, res, next) => {
   if (req.auth?.user?.must_change_password) {
     return res.status(403).json({ message: 'Hãy đổi mật khẩu trước khi tiếp tục sử dụng hệ thống.' });
