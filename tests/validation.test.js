@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   assertValid,
+  deriveEmploymentStatus,
   isValidDate,
   isValidEmail,
   isValidNumber,
@@ -33,4 +34,12 @@ test('range and assertion helpers return useful validation errors', () => {
   assert.doesNotThrow(() => validateDateRange('2025-01-01', '2025-01-02'));
   assert.throws(() => validateDateRange('2025-01-02', '2025-01-01'), /Ngày kết thúc/);
   assert.throws(() => assertValid(false, 'Invalid input.', 422), error => error.message === 'Invalid input.' && error.status === 422);
+});
+
+test('employment status follows the probation end date and preserves leave or exit statuses', () => {
+  const today = new Date('2026-12-01T00:00:00.000Z');
+  assert.equal(deriveEmploymentStatus('2026-12-01', 'active', today), 'probation');
+  assert.equal(deriveEmploymentStatus('2026-11-30', 'probation', today), 'active');
+  assert.equal(deriveEmploymentStatus('2027-01-01', 'on_leave', today), 'on_leave');
+  assert.equal(deriveEmploymentStatus('2026-11-30', null, today), 'active');
 });

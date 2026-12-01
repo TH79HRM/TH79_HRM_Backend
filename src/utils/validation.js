@@ -12,6 +12,21 @@ export function isValidDate(value) {
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
+export function deriveEmploymentStatus(probationEndDate, currentStatus = null, today = new Date()) {
+  if (['on_leave', 'resigned', 'inactive', 'terminated'].includes(currentStatus)) {
+    return currentStatus;
+  }
+  if (!probationEndDate) return currentStatus || 'active';
+
+  const endDate = String(probationEndDate).slice(0, 10);
+  if (!isValidDate(endDate)) return currentStatus || 'active';
+
+  const todayDate = today instanceof Date && !Number.isNaN(today.getTime())
+    ? today.toISOString().slice(0, 10)
+    : String(today).slice(0, 10);
+  return endDate >= todayDate ? 'probation' : 'active';
+}
+
 export function isValidTime(value) {
   return typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
 }

@@ -16,7 +16,7 @@ import { hydrateLegacyId, hydrateLegacyIds } from '../utils/legacySeedIdentity.j
 import { getDigitalDocumentCoverage, getRequiredDocumentTypes } from '../services/documentCoverageService.js';
 import { ensureOrganizationIds } from '../services/organizationService.js';
 import { hasPermission } from '../services/permissionService.js';
-import { assertValid, isValidDate, isValidEmail, isValidNumber, isValidPhone } from '../utils/validation.js';
+import { assertValid, deriveEmploymentStatus, isValidDate, isValidEmail, isValidNumber, isValidPhone } from '../utils/validation.js';
 
 const router = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
@@ -206,6 +206,8 @@ router.post('/import/confirm', can('employee.import'), async (req, res) => {
   assertValid(prepared.length > 0, 'Không có dòng hợp lệ để import.');
   let created = 0, updated = 0;
   for (const {d,target} of prepared) {
+    d.employment_status = deriveEmploymentStatus(d.probation_end_date, d.employment_status);
+    d.contract_status_id = d.employment_status === 'probation' ? 2 : 1;
     if (target?._id) {
       await Employees.updateOne({ _id: target._id }, { $set: { ...d, updated_at: new Date() } });
       updated++;
@@ -340,6 +342,8 @@ router.post('/', can('employee.create'), async (req, res) => {
   await validateEmployeePayload(req.body);
   const id = await nextId('employees');
   const d = sanitizeEmployee(req.body);
+  d.employment_status = deriveEmploymentStatus(d.probation_end_date, d.employment_status);
+  d.contract_status_id = d.employment_status === 'probation' ? 2 : 1;
   d.id = id; d.company_id = 1;
   d.employee_code = d.employee_code || `TH79-NV${String(id).padStart(4, '0')}`;
   d.created_at = new Date(); d.updated_at = new Date(); d.deleted_at = null;
@@ -355,6 +359,15 @@ router.put('/:id', can('employee.update'), async (req, res) => {
   if (!old) return res.status(404).json({ message: 'Không tìm thấy nhân viên.' });
   await validateEmployeePayload(req.body, old._id);
   const d = sanitizeEmployee(req.body);
+  const datesChanged = Object.prototype.hasOwnProperty.call(req.body, 'join_date')
+    || Object.prototype.hasOwnProperty.call(req.body, 'probation_end_date');
+  if (datesChanged) {
+    d.employment_status = deriveEmploymentStatus(
+      d.probation_end_date ?? old.probation_end_date,
+      d.employment_status ?? old.employment_status
+    );
+    d.contract_status_id = d.employment_status === 'probation' ? 2 : 1;
+  }
   await Employees.updateOne({ _id: old._id }, { $set: { ...d, updated_at: new Date() } });
   if (hasPermission(req.auth, 'payroll.manage')) await upsertSalaryProfile(Number(old.id), req.body);
   if (d.employment_status && d.employment_status !== old.employment_status) {
