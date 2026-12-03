@@ -1,13 +1,13 @@
 import { Router } from 'express';
-import { AttendanceRecords, Employees, LeaveRequests, LeaveTypes } from '../models/raw.js';
+import { AttendanceRecords, Employees, LeaveRequests, LeaveTypes, PublicHolidays } from '../models/raw.js';
 import { anyPermission } from '../middleware/auth.js';
 import { hasPermission } from '../services/permissionService.js';
 import { nextId } from '../utils/id.js';
 import { audit } from '../services/auditService.js';
-import { enrichEmployees } from '../services/employeeService.js';
+import { employeeById, enrichEmployees } from '../services/employeeService.js';
 import { idVariants } from '../utils/legacyId.js';
 import { hydrateLegacyIds } from '../utils/legacySeedIdentity.js';
-import { ensureAttendanceDefaults, getEmployeeLeaveBalance, syncApprovedPaidLeaveToAttendance, vnNowParts } from '../services/attendanceService.js';
+import { countWorkingLeaveDays, ensureAttendanceDefaults, ensureYearHolidays, getEmployeeLeaveBalance, syncApprovedPaidLeaveToAttendance, vnNowParts } from '../services/attendanceService.js';
 import { assertValid, isValidDate, isValidNumber } from '../utils/validation.js';
 
 const router = Router();
@@ -89,14 +89,51 @@ async function resolveLeavePricing({ kind, leaveType, employee, totalDays, start
   return { isPaid: 0, leaveName: leaveType?.leave_name || 'Nghỉ không phép (không lương)' };
 }
 
+async function validateLeaveOrOtRules({ kind, employeeId, startDate, endDate, hours, excludeId = null }) {
+  if (kind === 'leave') {
+    const overlapFilter = {
+      employee_id: { $in: idVariants(employeeId) },
+      request_kind: 'leave',
+      status: { $in: ['pending', 'approved'] },
+      start_date: { $lte: endDate },
+      end_date: { $gte: startDate }
+    };
+    if (excludeId !== null) overlapFilter.id = { $nin: idVariants(excludeId) };
+    const overlap = await LeaveRequests.findOne(overlapFilter).lean();
+    assertValid(!overlap, `Đã có đơn nghỉ phép trùng khoảng ngày (${overlap?.start_date} → ${overlap?.end_date}).`);
+    return;
+  }
+
+  const yr = Number(startDate.slice(0, 4));
+  await ensureYearHolidays(yr);
+  const dow = new Date(`${startDate}T00:00:00Z`).getUTCDay();
+  const isHoliday = Boolean(await PublicHolidays.findOne({ holiday_date: startDate, is_paid: { $ne: 0 } }).lean());
+  const maxDailyOt = (dow === 0 || isHoliday) ? 12 : 4;
+  assertValid(Number(hours) <= maxDailyOt, `Ngày ${isHoliday ? 'lễ' : dow === 0 ? 'Chủ nhật' : 'thường'} chỉ được đăng ký tối đa ${maxDailyOt} giờ OT (Bộ luật Lao động 2019).`);
+
+  const monthPrefix = startDate.slice(0, 7);
+  const yearFilter = {
+    employee_id: { $in: idVariants(employeeId) },
+    request_kind: 'overtime',
+    status: { $in: ['pending', 'approved'] },
+    start_date: { $gte: `${yr}-01-01`, $lte: `${yr}-12-31` }
+  };
+  if (excludeId !== null) yearFilter.id = { $nin: idVariants(excludeId) };
+  const yearOtRows = await LeaveRequests.find(yearFilter).lean();
+  const monthHours = yearOtRows.filter(r => String(r.start_date || '').startsWith(monthPrefix)).reduce((s, r) => s + (Number(r.hours) || 0), 0);
+  const yearHours = yearOtRows.reduce((s, r) => s + (Number(r.hours) || 0), 0);
+  assertValid(monthHours + Number(hours) <= 40, `Tổng giờ OT tháng ${monthPrefix} (${monthHours + Number(hours)}h) vượt giới hạn luật định 40 giờ/tháng.`);
+  assertValid(yearHours + Number(hours) <= 300, `Tổng giờ OT năm ${yr} (${yearHours + Number(hours)}h) vượt giới hạn luật định 300 giờ/năm.`);
+}
+
 router.post('/requests', async (req, res, next) => {
   try {
     await ensureAttendanceDefaults();
     const canManage = hasPermission(req.auth, 'attendance.manage') || hasPermission(req.auth, 'employee.update');
-    const employeeId = Number((canManage && req.body.employee_id) ? req.body.employee_id : (req.auth?.user?.employee_id || 0));
-    assertValid(Number.isSafeInteger(employeeId) && employeeId > 0, 'Vui lòng chọn nhân viên hoặc liên kết hồ sơ nhân viên.');
-    const employee = await Employees.findOne({ id: { $in: idVariants(employeeId) }, deleted_at: null }).lean();
+    const rawEmpTarget = (canManage && req.body.employee_id) ? req.body.employee_id : (req.auth?.user?.employee_id || 0);
+    const employee = rawEmpTarget ? await employeeById(rawEmpTarget) : null;
     assertValid(employee && ['probation', 'active'].includes(employee.employment_status), 'Nhân viên không tồn tại hoặc không còn làm việc.');
+    const employeeId = Number(employee.id);
 
     const kind = req.body.request_kind;
     assertValid(['leave', 'overtime'].includes(kind), 'Loại yêu cầu không hợp lệ.');
@@ -120,8 +157,9 @@ router.post('/requests', async (req, res, next) => {
       assertValid(Number(req.body.hours) * 2 % 1 === 0, 'Số giờ OT phải theo bước 0,5 giờ.');
     }
 
-    const totalDays = kind === 'overtime' ? 0
-      : Math.round((new Date(`${end_date}T00:00:00Z`).getTime() - new Date(`${start_date}T00:00:00Z`).getTime()) / 86400000) + 1;
+    await validateLeaveOrOtRules({ kind, employeeId, startDate: start_date, endDate: end_date, hours: req.body.hours });
+    const totalDays = kind === 'overtime' ? 0 : await countWorkingLeaveDays(start_date, end_date);
+    if (kind === 'leave') assertValid(totalDays > 0, 'Khoảng ngày đã chọn chỉ rơi vào Chủ nhật hoặc ngày lễ, không cần tạo đơn nghỉ phép.');
 
     const { isPaid: computedIsPaid, leaveName: computedLeaveName } = await resolveLeavePricing({
       kind, leaveType, employee, totalDays, startDate: start_date
@@ -187,7 +225,7 @@ router.post('/requests/:id/review', anyPermission('attendance.manage', 'employee
 
     if (status === 'approved' && existing.request_kind !== 'overtime') {
       const [employee, rawTypes] = await Promise.all([
-        Employees.findOne({ id: { $in: idVariants(existing.employee_id) }, deleted_at: null }).lean(),
+        employeeById(existing.employee_id),
         LeaveTypes.find({}).lean()
       ]);
       const types = hydrateLegacyIds('leave_types', rawTypes);
@@ -237,7 +275,7 @@ router.put('/requests/:id', async (req, res, next) => {
     const currentEmpId = Number(req.auth?.user?.employee_id || 0);
     assertValid(canManage || Number(existing.employee_id) === currentEmpId, 'Bạn không có quyền sửa đơn này.');
 
-    const employee = await Employees.findOne({ id: { $in: idVariants(existing.employee_id) }, deleted_at: null }).lean();
+    const employee = await employeeById(existing.employee_id);
     assertValid(employee && ['probation', 'active'].includes(employee.employment_status), 'Nhân viên không tồn tại hoặc không còn làm việc.');
 
     const kind = req.body.request_kind || existing.request_kind;
@@ -262,8 +300,9 @@ router.put('/requests/:id', async (req, res, next) => {
       assertValid(Number(req.body.hours) * 2 % 1 === 0, 'Số giờ OT phải theo bước 0,5 giờ.');
     }
 
-    const totalDays = kind === 'overtime' ? 0
-      : Math.round((new Date(`${end_date}T00:00:00Z`).getTime() - new Date(`${start_date}T00:00:00Z`).getTime()) / 86400000) + 1;
+    await validateLeaveOrOtRules({ kind, employeeId: existing.employee_id, startDate: start_date, endDate: end_date, hours: req.body.hours ?? existing.hours, excludeId: id });
+    const totalDays = kind === 'overtime' ? 0 : await countWorkingLeaveDays(start_date, end_date);
+    if (kind === 'leave') assertValid(totalDays > 0, 'Khoảng ngày đã chọn chỉ rơi vào Chủ nhật hoặc ngày lễ.');
 
     const { isPaid, leaveName } = await resolveLeavePricing({
       kind, leaveType, employee, totalDays, startDate: start_date
