@@ -33,16 +33,53 @@ const DEFAULT_SETTINGS = Object.freeze({
   source_note: 'Mặc định 2026: BHXH 8%, BHYT 1,5%, BHTN 1%; giảm trừ bản thân 15,5 triệu và người phụ thuộc 6,2 triệu; PIT 5 bậc. Kế toán cần rà soát đối tượng/căn cứ đóng thực tế trước khi duyệt.'
 });
 
+function normalizePeriodCode(period) {
+  const raw = String(period?.salary_code ?? '').trim();
+  if (raw && !/^\d+$/.test(raw) && raw.length >= 2) return raw;
+  if (period?.salary_year && period?.salary_month) {
+    return `TH79-${period.salary_year}-${String(period.salary_month).padStart(2, '0')}`;
+  }
+  return raw || '';
+}
+
+function summarizePeriodItems(items = []) {
+  const totals = items.reduce((a, x) => {
+    a.total_gross += nonNegative(x.gross_salary);
+    a.total_deduction += nonNegative(x.total_deduction);
+    a.total_net += nonNegative(x.net_salary);
+    return a;
+  }, { total_gross: 0, total_deduction: 0, total_net: 0 });
+  return {
+    total_employee: items.length,
+    total_gross: roundMoney(totals.total_gross),
+    total_deduction: roundMoney(totals.total_deduction),
+    total_net: roundMoney(totals.total_net)
+  };
+}
+
+function formatPeriodSummary(period, items = []) {
+  return {
+    ...period,
+    ...summarizePeriodItems(items),
+    salary_code: normalizePeriodCode(period),
+    salary_name: period.salary_name || (period.salary_month && period.salary_year ? `Bảng lương ${period.salary_month}/${period.salary_year}` : ''),
+    manage_id: period._id?.toString?.()
+  };
+}
+
 router.get('/', can('payroll.view'), async (req, res, next) => {
   try {
     const periods = await PayrollPeriods.find({}).sort({ salary_year: -1, salary_month: -1, id: -1 }).lean();
     const periodIds = periods.flatMap(p => idVariants(p.id));
     const items = periodIds.length ? await PayrollItems.find({ payroll_period_id: { $in: periodIds } }).lean() : [];
+    const itemsByPeriod = new Map();
+    for (const item of items) {
+      const key = String(Number(item.payroll_period_id));
+      if (!itemsByPeriod.has(key)) itemsByPeriod.set(key, []);
+      itemsByPeriod.get(key).push(item);
+    }
     res.json({
-      periods: periods.map(p => {
-        const own = items.filter(x => Number(x.payroll_period_id) === Number(p.id));
-        return { ...p, total_employee: own.length || Number(p.total_employee || 0), manage_id: p._id?.toString?.() };
-      })
+      periods: periods.map(p => formatPeriodSummary(p, itemsByPeriod.get(String(Number(p.id))) || []))
     });
   } catch (error) { next(error); }
 });
@@ -104,12 +141,16 @@ router.get('/periods/:id', can('payroll.view'), async (req, res, next) => {
     if (!period) return res.status(404).json({ message: 'Không tìm thấy kỳ lương.' });
     const items = await PayrollItems.find({ payroll_period_id: { $in: idVariants(period.id) } }).sort({ id: 1 }).lean();
     const employeeIds = [...new Set(items.map(x => Number(x.employee_id)).filter(Number.isFinite))];
-    const employees = await enrichEmployees(await Employees.find({ id: { $in: employeeIds } }).lean());
+    const [rawEmployees, settings] = await Promise.all([
+      employeeIds.length ? Employees.find({ id: { $in: employeeIds.flatMap(idVariants) } }).lean() : [],
+      getSettings()
+    ]);
+    const employees = await enrichEmployees(rawEmployees);
     const employeeMap = new Map(employees.map(e => [Number(e.id), e]));
     res.json({
-      period: { ...period, manage_id: period._id?.toString?.() },
+      period: formatPeriodSummary(period, items),
       items: items.map(x => ({ ...x, manage_id: x._id?.toString?.(), employee: employeeMap.get(Number(x.employee_id)) || null })),
-      settings: await getSettings()
+      settings
     });
   } catch (error) { next(error); }
 });
@@ -261,7 +302,7 @@ router.get('/periods/:periodId/items/:itemId/payslip', can('payroll.view'), asyn
     if (!item) return res.status(404).json({ message: 'Không tìm thấy phiếu lương.' });
     const [employee, company] = await Promise.all([employeeById(item.employee_id), getCompanyInfo()]);
     res.json({
-      period,
+      period: { ...period, salary_code: normalizePeriodCode(period), manage_id: period._id?.toString?.() },
       item: { ...item, manage_id: item._id?.toString?.() },
       employee,
       company
@@ -278,7 +319,7 @@ router.get('/my', async (req, res, next) => {
       periodIds.length ? PayrollPeriods.find({ id: { $in: periodIds.flatMap(idVariants) } }).lean() : [],
       getCompanyInfo()
     ]);
-    const periodMap = new Map(periods.map(p => [Number(p.id), p]));
+    const periodMap = new Map(periods.map(p => [Number(p.id), { ...p, salary_code: normalizePeriodCode(p) }]));
     res.json({
       company,
       items: items.map(item => {
@@ -423,15 +464,9 @@ function calculatePit(taxable, brackets = DEFAULT_SETTINGS.pit_brackets) {
 
 async function recomputePeriodTotals(periodId) {
   const items = await PayrollItems.find({ payroll_period_id: { $in: idVariants(periodId) } }).lean();
-  const totals = items.reduce((a, x) => {
-    a.total_gross += nonNegative(x.gross_salary);
-    a.total_deduction += nonNegative(x.total_deduction);
-    a.total_net += nonNegative(x.net_salary);
-    return a;
-  }, { total_gross: 0, total_deduction: 0, total_net: 0 });
+  const summary = summarizePeriodItems(items);
   await PayrollPeriods.updateOne({ id: { $in: idVariants(periodId) } }, { $set: {
-    total_employee: items.length,
-    total_gross: roundMoney(totals.total_gross), total_deduction: roundMoney(totals.total_deduction), total_net: roundMoney(totals.total_net), updated_at: new Date()
+    ...summary, updated_at: new Date()
   } });
 }
 

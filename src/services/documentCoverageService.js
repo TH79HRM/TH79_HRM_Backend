@@ -1,10 +1,13 @@
-import { DocumentTypes, EmployeeDocuments, EmployeeDocumentFiles } from '../models/raw.js';
+import { EmployeeDocuments, EmployeeDocumentFiles } from '../models/raw.js';
 import { idVariants } from '../utils/legacyId.js';
 import { hydrateLegacyId, hydrateLegacyIds } from '../utils/legacySeedIdentity.js';
+import { getLookupRows } from './lookupCache.js';
 
 export async function getRequiredDocumentTypes() {
-  const rows = await DocumentTypes.find({ status: 'active', is_required: { $in: [1, true, '1', 'true'] } }).sort({ id: 1 }).lean();
-  return hydrateLegacyIds('document_types', rows);
+  const rows = await getLookupRows('document_types');
+  return rows
+    .filter(x => x.status === 'active' && (x.is_required === 1 || x.is_required === true || x.is_required === '1' || x.is_required === 'true'))
+    .sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
 }
 
 function publicEmployeeId(row) {
@@ -29,6 +32,8 @@ export async function getDigitalDocumentCoverage(employeeRows = [], requiredType
 
   const presentByEmployee = new Map(employees.map(x => [asKey(x.id), new Set()]));
   if (!employees.length || !requiredIds.length) {
+    const missingEmployees = requiredIds.length ? employees.length : 0;
+    const completeEmployees = requiredIds.length ? 0 : employees.length;
     return {
       requiredTypes: types,
       requiredIds,
@@ -37,7 +42,9 @@ export async function getDigitalDocumentCoverage(employeeRows = [], requiredType
       missing: employees.length * requiredIds.length,
       totalRequired: employees.length * requiredIds.length,
       percent: requiredIds.length ? 0 : 100,
-      missingEmployees: requiredIds.length ? employees.length : 0
+      completeEmployees,
+      missingEmployees,
+      totalEmployees: employees.length
     };
   }
 
@@ -65,7 +72,19 @@ export async function getDigitalDocumentCoverage(employeeRows = [], requiredType
   const totalRequired = employees.length * requiredIds.length;
   const missing = Math.max(0, totalRequired - completed);
   const missingEmployees = [...presentByEmployee.values()].filter(set => set.size < requiredIds.length).length;
+  const completeEmployees = Math.max(0, employees.length - missingEmployees);
   const percent = totalRequired ? Math.round((completed / totalRequired) * 100) : 100;
 
-  return { requiredTypes: types, requiredIds, presentByEmployee, completed, missing, totalRequired, percent, missingEmployees };
+  return {
+    requiredTypes: types,
+    requiredIds,
+    presentByEmployee,
+    completed,
+    missing,
+    totalRequired,
+    percent,
+    completeEmployees,
+    missingEmployees,
+    totalEmployees: employees.length
+  };
 }
