@@ -14,6 +14,7 @@ import { escapeRegex } from '../utils/normalize.js';
 import { getByLegacyId, idVariants, mapByLegacyId } from '../utils/legacyId.js';
 import { hydrateLegacyId, hydrateLegacyIds } from '../utils/legacySeedIdentity.js';
 import { getDigitalDocumentCoverage, getRequiredDocumentTypes } from '../services/documentCoverageService.js';
+import { getLookupRows } from '../services/lookupCache.js';
 import { ensureOrganizationIds } from '../services/organizationService.js';
 import { hasPermission } from '../services/permissionService.js';
 import { assertValid, deriveEmploymentStatus, isValidDate, isValidEmail, isValidNumber, isValidPhone } from '../utils/validation.js';
@@ -26,19 +27,29 @@ router.get('/lookups', async (req, res, next) => {
     // Guarantees branch/department/position numeric ids are unique before they
     // are exposed as <option> values in employee forms.
     await ensureOrganizationIds();
-    const [branches, departments, positions, statuses, documentTypes] = await Promise.all([
-      Branches.find({ status: 'active' }).sort({ branch_name: 1 }).lean(),
-      Departments.find({ status: 'active' }).sort({ department_name: 1 }).lean(),
-      Positions.find({ status: 'active' }).sort({ position_name: 1 }).lean(),
-      ContractStatuses.find({ is_active: 1 }).sort({ sort_order: 1 }).lean(),
-      DocumentTypes.find({ status: 'active' }).sort({ id: 1 }).lean()
+    const [allBranches, allDepartments, allPositions, allStatuses, allDocumentTypes] = await Promise.all([
+      getLookupRows('branches'),
+      getLookupRows('departments'),
+      getLookupRows('positions'),
+      getLookupRows('contract_statuses'),
+      getLookupRows('document_types')
     ]);
     res.json({
-      branches: hydrateLegacyIds('branches', branches),
-      departments: hydrateLegacyIds('departments', departments),
-      positions: hydrateLegacyIds('positions', positions),
-      statuses: hydrateLegacyIds('contract_statuses', statuses),
-      documentTypes: hydrateLegacyIds('document_types', documentTypes)
+      branches: allBranches
+        .filter(x => x.status === 'active')
+        .sort((a, b) => String(a.branch_name || '').localeCompare(String(b.branch_name || ''))),
+      departments: allDepartments
+        .filter(x => x.status === 'active')
+        .sort((a, b) => String(a.department_name || '').localeCompare(String(b.department_name || ''))),
+      positions: allPositions
+        .filter(x => x.status === 'active')
+        .sort((a, b) => String(a.position_name || '').localeCompare(String(b.position_name || ''))),
+      statuses: allStatuses
+        .filter(x => Number(x.is_active) === 1 || x.is_active === true)
+        .sort((a, b) => Number(a.sort_order || 0) - Number(b.sort_order || 0)),
+      documentTypes: allDocumentTypes
+        .filter(x => x.status === 'active')
+        .sort((a, b) => Number(a.id || 0) - Number(b.id || 0))
     });
   } catch (error) { next(error); }
 });
@@ -239,27 +250,48 @@ router.get('/', can('employee.view'), async (req, res) => {
 
   // Tình trạng hồ sơ được tính từ file số thực tế (Cloudinary hoặc file legacy),
   // không chỉ dựa vào document_status. Nhờ vậy bộ lọc phản ánh đúng file đã upload.
-  const requiredTypes = await getRequiredDocumentTypes();
-  const requiredIds = requiredTypes.map(x => Number(x.id)).filter(Number.isFinite);
-  if (req.query.doc && requiredIds.length) {
-    const candidates = await Employees.find(filter).lean();
-    const coverage = await getDigitalDocumentCoverage(candidates, requiredTypes);
-    const matchedMongoIds = candidates.filter(row => {
-      const employee = hydrateLegacyId('employees', row);
-      const count = coverage.presentByEmployee.get(String(Number(employee.id)))?.size || 0;
-      return req.query.doc === 'missing' ? count < requiredIds.length
-        : req.query.doc === 'complete' ? count >= requiredIds.length
-        : true;
-    }).map(row => row._id);
-    filter._id = { $in: matchedMongoIds };
+  let rows, total, items, pageCoverage, requiredIds;
+  if (req.query.doc) {
+    const [requiredTypes, candidates] = await Promise.all([
+      getRequiredDocumentTypes(),
+      Employees.find(filter).sort({ id: 1 }).lean()
+    ]);
+    requiredIds = requiredTypes.map(x => Number(x.id)).filter(Number.isFinite);
+    if (requiredIds.length) {
+      pageCoverage = await getDigitalDocumentCoverage(candidates, requiredTypes);
+      const matched = candidates.filter(row => {
+        const employee = hydrateLegacyId('employees', row);
+        const count = pageCoverage.presentByEmployee.get(String(Number(employee.id)))?.size || 0;
+        return req.query.doc === 'missing' ? count < requiredIds.length
+          : req.query.doc === 'complete' ? count >= requiredIds.length
+          : true;
+      });
+      total = matched.length;
+      rows = matched.slice((page - 1) * limit, page * limit);
+      items = await enrichEmployees(rows);
+    } else {
+      total = candidates.length;
+      rows = candidates.slice((page - 1) * limit, page * limit);
+      [items, pageCoverage] = await Promise.all([
+        enrichEmployees(rows),
+        getDigitalDocumentCoverage(rows, requiredTypes)
+      ]);
+    }
+  } else {
+    const [requiredTypes, foundRows, foundTotal] = await Promise.all([
+      getRequiredDocumentTypes(),
+      Employees.find(filter).sort({ id: 1 }).skip((page - 1) * limit).limit(limit).lean(),
+      Employees.countDocuments(filter)
+    ]);
+    requiredIds = requiredTypes.map(x => Number(x.id)).filter(Number.isFinite);
+    rows = foundRows;
+    total = foundTotal;
+    [items, pageCoverage] = await Promise.all([
+      enrichEmployees(rows),
+      getDigitalDocumentCoverage(rows, requiredTypes)
+    ]);
   }
 
-  const [rows, total] = await Promise.all([
-    Employees.find(filter).sort({ id: 1 }).skip((page - 1) * limit).limit(limit).lean(),
-    Employees.countDocuments(filter)
-  ]);
-  const items = await enrichEmployees(rows);
-  const pageCoverage = await getDigitalDocumentCoverage(rows, requiredTypes);
   res.json({
     items: items.map(e => ({
       ...e,
@@ -279,18 +311,17 @@ router.get('/:id', can('employee.view'), async (req, res) => {
   // incorrect document/history counts on migrated databases.
   const employeeIds = idVariants(employee.id);
 
-  const [documents, contracts, history, types, contractTypes, salaryProfiles, decisions] = await Promise.all([
+  const [documents, contracts, history, safeTypes, contractTypes, salaryProfiles, decisions] = await Promise.all([
     EmployeeDocuments.find({ employee_id: { $in: employeeIds } }).sort({ document_type_id: 1 }).lean(),
     EmployeeContracts.find({ employee_id: { $in: employeeIds } }).sort({ id: -1 }).lean(),
     EmployeeStatusHistory.find({ employee_id: { $in: employeeIds } }).sort({ effective_date: -1, id: -1 }).lean(),
-    DocumentTypes.find({}).lean(),
+    getLookupRows('document_types'),
     ContractTypes.find({}).lean(),
     SalaryProfiles.find({ employee_id: { $in: employeeIds } }).sort({ effective_from: -1, id: -1 }).lean(),
     EmployeeDecisions.find({ employee_id: { $in: employeeIds } }).sort({ effective_date: -1, decision_date: -1, id: -1 }).lean()
   ]);
 
   const safeDocuments = hydrateLegacyIds('employee_documents', documents);
-  const safeTypes = hydrateLegacyIds('document_types', types);
   const safeContractTypes = hydrateLegacyIds('contract_types', contractTypes);
   const docIds = safeDocuments.flatMap(d => idVariants(d.id));
   // Contracts may not have a stable legacy key in very old conversions. Keep

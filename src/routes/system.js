@@ -16,6 +16,7 @@ import { idVariants } from '../utils/legacyId.js';
 import { hydrateLegacyId, hydrateLegacyIds } from '../utils/legacySeedIdentity.js';
 import { isRoleEnabled, roleLabel, roleLookupFilter } from '../utils/roleIdentity.js';
 import { ensureOrganizationIds } from '../services/organizationService.js';
+import { invalidateLookupCache } from '../services/lookupCache.js';
 import { assertValid, isValidEmail, isValidNumber } from '../utils/validation.js';
 
 const router = Router();
@@ -236,6 +237,7 @@ for (const config of [
         updated_at: new Date()
       };
       const created = await Model.create(row);
+      invalidateLookupCache(collection);
       await audit(req, {
         module: 'organization', action: 'create', recordType: pathName.slice(0, -1), recordId: id,
         description: `Tạo ${label}: ${row[nameKey]}`, newValues: row
@@ -258,6 +260,7 @@ for (const config of [
         updated_at: new Date()
       };
       await Model.updateOne({ _id: target._id }, { $set: set });
+      invalidateLookupCache(collection);
       await audit(req, {
         module: 'organization', action: 'update', recordType: pathName.slice(0, -1), recordId: target.id ?? null,
         description: `Cập nhật ${label}: ${normalized.name}`,
@@ -285,6 +288,7 @@ for (const config of [
         });
       }
       await Model.deleteOne({ _id: target._id });
+      invalidateLookupCache(collection);
       await audit(req, {
         module: 'organization', action: 'delete', recordType: pathName.slice(0, -1), recordId: relationId ?? null,
         description: `Xóa ${label}: ${target[nameKey]}`,

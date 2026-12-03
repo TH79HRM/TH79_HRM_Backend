@@ -1,7 +1,8 @@
 import mongoose from 'mongoose';
-import { Branches, Departments, Employees, Positions, ContractStatuses } from '../models/raw.js';
-import { getByLegacyId, idVariants, mapByLegacyId } from '../utils/legacyId.js';
-import { hydrateLegacyId, hydrateLegacyIds, legacyIdentityById } from '../utils/legacySeedIdentity.js';
+import { Employees } from '../models/raw.js';
+import { getByLegacyId, idVariants } from '../utils/legacyId.js';
+import { hydrateLegacyId, legacyIdentityById } from '../utils/legacySeedIdentity.js';
+import { getLookupMaps } from './lookupCache.js';
 
 /**
  * Resolve lookup names for migrated employees.
@@ -12,24 +13,7 @@ import { hydrateLegacyId, hydrateLegacyIds, legacyIdentityById } from '../utils/
 export async function enrichEmployees(rows = []) {
   if (!rows.length) return [];
 
-  const [rawBranches, rawDepartments, rawPositions, rawStatuses] = await Promise.all([
-    Branches.find({}).lean(),
-    Departments.find({}).lean(),
-    Positions.find({}).lean(),
-    ContractStatuses.find({}).lean()
-  ]);
-
-  const branches = hydrateLegacyIds('branches', rawBranches);
-  const departments = hydrateLegacyIds('departments', rawDepartments);
-  const positions = hydrateLegacyIds('positions', rawPositions);
-  const statuses = hydrateLegacyIds('contract_statuses', rawStatuses);
-
-  const maps = {
-    branch: mapByLegacyId(branches),
-    department: mapByLegacyId(departments),
-    position: mapByLegacyId(positions),
-    status: mapByLegacyId(statuses)
-  };
+  const maps = await getLookupMaps();
 
   return rows.map(raw => {
     const row = hydrateLegacyId('employees', raw);
