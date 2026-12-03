@@ -187,7 +187,8 @@ router.post('/periods/:id/sync-attendance', can('payroll.manage'), async (req, r
       const applied = nonNegative(item.applied_salary) || nonNegative(item.base_salary);
       const hourlyRate = applied > 0 ? applied / (standard * 8) : 0;
       const otHours = nonNegative(ts.overtime_hours);
-      const otPay = roundMoney(otHours * hourlyRate * 1.5);
+      const weightedOt = ts.overtime_weighted_hours !== undefined ? nonNegative(ts.overtime_weighted_hours) : otHours * 1.5;
+      const otPay = roundMoney(weightedOt * hourlyRate);
       const patch = {
         ...item,
         actual_work_days: ts.payable_work_days,

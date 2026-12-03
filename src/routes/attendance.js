@@ -22,6 +22,7 @@ import {
   buildBadgeCode,
   buildMonthlyTimesheet,
   buildQrPayload,
+  computePunchMetrics,
   enrollEmployeeBiometric,
   ensureAttendanceDefaults,
   ensureYearHolidays,
@@ -715,42 +716,38 @@ router.post('/records', can('attendance.manage'), async (req, res, next) => {
     }
     const shiftId = Number(req.body.shift_id || 1);
     assertValid(Number.isSafeInteger(shiftId) && shiftId > 0, 'Ca làm việc không hợp lệ.');
-    assertValid(await WorkShifts.findOne({ id: { $in: idVariants(shiftId) } }).lean(), 'Không tìm thấy ca làm việc.');
+    const shift = await WorkShifts.findOne({ id: { $in: idVariants(shiftId) } }).lean();
+    assertValid(shift, 'Không tìm thấy ca làm việc.');
     if (req.body.status !== undefined) {
       assertValid(['present', 'late', 'early_leave', 'late_and_early', 'absent', 'leave', 'holiday'].includes(req.body.status), 'Trạng thái chấm công không hợp lệ.');
     }
 
-    const inMin = timeToMinutes(check_in_label);
-    const outMin = check_out_label ? timeToMinutes(check_out_label) : null;
-    const late_minutes = Math.max(0, inMin - (8 * 60 + 10));
-    const early_leave_minutes = outMin !== null ? Math.max(0, (17 * 60 + 30) - outMin) : 0;
-    const grossMins = outMin !== null ? Math.max(0, outMin - inMin) : 0;
-    const netMins = Math.max(0, grossMins - (grossMins > 300 ? 90 : 0));
-    const worked_hours = Math.round((netMins / 60) * 100) / 100;
-    const overtime_hours = outMin !== null && outMin > 18 * 60 ? Math.round(((outMin - (17 * 60 + 30)) / 60) * 100) / 100 : 0;
-    const work_unit = check_out_label ? (worked_hours >= 6 ? 1 : worked_hours >= 3 ? 0.5 : 0.25) : 0.5;
-    const status = req.body.status || (late_minutes > 0 ? (early_leave_minutes > 0 ? 'late_and_early' : 'late') : (early_leave_minutes > 0 ? 'early_leave' : 'present'));
+    const checkInDate = new Date(`${work_date}T${check_in_label}:00+07:00`);
+    const checkOutDate = check_out_label ? new Date(`${work_date}T${check_out_label}:00+07:00`) : null;
+    const metrics = computePunchMetrics({ checkInDate, checkOutDate, shift });
+    const status = req.body.status || metrics.status;
 
     const empId = Number(emp.id);
     const existing = await AttendanceRecords.findOne({ employee_id: { $in: idVariants(empId) }, work_date }).lean();
     const payload = {
       employee_id: empId,
       shift_id: shiftId,
-      shift_name: req.body.shift_name || 'Ca hành chính',
+      shift_name: req.body.shift_name || shift.shift_name || 'Ca hành chính',
       work_date,
-      check_in_time: new Date(`${work_date}T${check_in_label}:00+07:00`),
+      check_in_time: checkInDate,
       check_in_label,
       check_in_method: req.body.method || 'manual',
       check_in_confidence: 100,
-      check_out_time: check_out_label ? new Date(`${work_date}T${check_out_label}:00+07:00`) : null,
+      check_out_time: checkOutDate,
       check_out_label,
       check_out_method: check_out_label ? (req.body.method || 'manual') : null,
       check_out_confidence: check_out_label ? 100 : null,
-      late_minutes,
-      early_leave_minutes,
-      worked_hours,
-      overtime_hours,
-      work_unit,
+      late_minutes: metrics.lateMinutes,
+      early_leave_minutes: metrics.earlyLeaveMinutes,
+      worked_hours: metrics.workedHours,
+      overtime_hours: metrics.overtimeHours,
+      night_hours: metrics.nightHours,
+      work_unit: metrics.workUnit,
       status,
       location: req.body.location || 'Chấm công thủ công HR',
       note: req.body.note || null,
@@ -954,29 +951,29 @@ router.post('/adjustments/:id/review', anyPermission('attendance.manage', 'emplo
       const checkIn = String(item.requested_check_in || '08:00').slice(0, 5);
       const checkOut = String(item.requested_check_out || '17:30').slice(0, 5);
       const existing = await AttendanceRecords.findOne({ employee_id: { $in: idVariants(empId) }, work_date: item.work_date }).lean();
-      const inMin = timeToMinutes(checkIn);
-      const outMin = timeToMinutes(checkOut);
-      const grossMins = Math.max(0, outMin - inMin);
-      const netMins = Math.max(0, grossMins - (grossMins > 300 ? 90 : 0));
-      const worked_hours = Math.round((netMins / 60) * 100) / 100;
+      const shift = await resolveShift(existing?.shift_id || 1);
+      const checkInDate = new Date(`${item.work_date}T${checkIn}:00+07:00`);
+      const checkOutDate = new Date(`${item.work_date}T${checkOut}:00+07:00`);
+      const metrics = computePunchMetrics({ checkInDate, checkOutDate, shift });
       const patch = {
         employee_id: empId,
-        shift_id: 1,
-        shift_name: 'Ca hành chính',
+        shift_id: Number(shift.id || 1),
+        shift_name: shift.shift_name || 'Ca hành chính',
         work_date: item.work_date,
-        check_in_time: new Date(`${item.work_date}T${checkIn}:00+07:00`),
+        check_in_time: checkInDate,
         check_in_label: checkIn,
         check_in_method: 'adjustment',
         check_in_confidence: 100,
-        check_out_time: new Date(`${item.work_date}T${checkOut}:00+07:00`),
+        check_out_time: checkOutDate,
         check_out_label: checkOut,
         check_out_method: 'adjustment',
         check_out_confidence: 100,
         late_minutes: 0,
         early_leave_minutes: 0,
-        worked_hours,
-        overtime_hours: 0,
-        work_unit: worked_hours >= 6 ? 1 : 0.5,
+        worked_hours: metrics.workedHours,
+        overtime_hours: metrics.overtimeHours,
+        night_hours: metrics.nightHours,
+        work_unit: metrics.workUnit,
         status: 'present',
         note: `Đã duyệt giải trình: ${item.reason}`,
         updated_at: new Date()
