@@ -121,7 +121,7 @@ export async function anomalyList(context = {}) {
   const anomalies = [];
   const toSummary = row => {
     const safe = hydrateLegacyId('employees', row);
-    return { id: safe.id, full_name: safe.full_name, employee_code: safe.employee_code };
+    return { id: safe.id, _id: safe._id?.toString?.() || safe._id, full_name: safe.full_name, employee_code: safe.employee_code };
   };
 
   for (const field of ['phone', 'email', 'identity_number']) {

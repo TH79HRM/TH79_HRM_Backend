@@ -44,24 +44,25 @@ export async function notificationFeed(limit = 30, context = {}) {
 
   const enrichedById = new Map(enriched.map(x => [Number(x.id), x]));
   const items = [];
+  const empKey = e => e?._id?.toString?.() || e?.id;
   for (const e of enriched) {
     if (e.probation_end_date) {
       const d = new Date(e.probation_end_date);
-      if (d <= in10) items.push({ type: 'probation', severity: d < today ? 'danger' : 'warning', employee_id: e.id, title: `${e.full_name} sắp hết thử việc`, detail: `Hạn: ${d.toLocaleDateString('vi-VN')}`, href: `/employees/${e.id}` });
+      if (d <= in10) items.push({ type: 'probation', severity: d < today ? 'danger' : 'warning', employee_id: e.id, title: `${e.full_name} sắp hết thử việc`, detail: `Hạn: ${d.toLocaleDateString('vi-VN')}`, href: `/employees/${empKey(e)}` });
     }
   }
   for (const c of contracts) {
     const d = new Date(c.end_date);
     if (d <= in30) {
       const e = enrichedById.get(Number(c.employee_id));
-      items.push({ type: 'contract', severity: d < today ? 'danger' : 'warning', employee_id: c.employee_id, title: `Hợp đồng ${e?.full_name || '#' + c.employee_id} sắp hết hạn`, detail: `Hạn: ${d.toLocaleDateString('vi-VN')}`, href: `/employees/${c.employee_id}` });
+      items.push({ type: 'contract', severity: d < today ? 'danger' : 'warning', employee_id: c.employee_id, title: `Hợp đồng ${e?.full_name || '#' + c.employee_id} sắp hết hạn`, detail: `Hạn: ${d.toLocaleDateString('vi-VN')}`, href: `/employees/${empKey(e) || c.employee_id}` });
     }
   }
   if (required.length && coverage) {
     for (const e of enriched) {
       const present = coverage.presentByEmployee.get(String(Number(e.id)))?.size || 0;
       const count = Math.max(0, required.length - present);
-      if (count) items.push({ type: 'document', severity: count >= 3 ? 'warning' : 'info', employee_id: e.id, title: `${e.full_name} thiếu ${count} hồ sơ số bắt buộc`, detail: e.employee_code, href: `/employees/${e.id}` });
+      if (count) items.push({ type: 'document', severity: count >= 3 ? 'warning' : 'info', employee_id: e.id, title: `${e.full_name} thiếu ${count} hồ sơ số bắt buộc`, detail: e.employee_code, href: `/employees/${empKey(e)}` });
     }
   }
   if (pendingLeaves) items.unshift({ type: 'approval', severity: 'warning', title: `${pendingLeaves} đơn nghỉ phép / OT chờ duyệt`, detail: 'Nghỉ phép & Tăng ca', href: '/self-service/requests' });

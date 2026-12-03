@@ -62,7 +62,7 @@ router.get('/reports', can('report.view'), async (req, res) => {
       const d = rows.get(Number(t.id));
       return !d || ['missing', 'expired'].includes(String(d.document_status || 'missing'));
     });
-    return { id: e.id, employee_code: e.employee_code, full_name: e.full_name, missing_count: absent.length, total_required: required.length, missing_names: absent.map(x => x.document_name) };
+    return { id: e.id, _id: e._id?.toString?.() || e._id, employee_code: e.employee_code, full_name: e.full_name, missing_count: absent.length, total_required: required.length, missing_names: absent.map(x => x.document_name) };
   }).filter(x => x.missing_count > 0).sort((a, b) => b.missing_count - a.missing_count || String(a.full_name).localeCompare(String(b.full_name), 'vi'));
 
   res.json({ summary: { employees: employees.length, documents: documents.length, contracts: contracts.length, branches: branches.length }, byBranch, byPosition, missing });
