@@ -384,11 +384,11 @@ router.post('/', can('employee.create'), async (req, res) => {
   d.id = id; d.company_id = 1;
   d.employee_code = d.employee_code || `TH79-NV${String(id).padStart(4, '0')}`;
   d.created_at = new Date(); d.updated_at = new Date(); d.deleted_at = null;
-  await Employees.create(d);
+  const created = await Employees.create(d);
   if (hasPermission(req.auth, 'payroll.manage')) await upsertSalaryProfile(id, req.body);
   await EmployeeStatusHistory.create({ id: await nextId('employee_status_history'), employee_id: id, old_status: null, new_status: d.employment_status || 'active', effective_date: new Date().toISOString().slice(0, 10), reason: 'Tạo hồ sơ' });
   await audit(req, { module: 'employees', action: 'create', recordType: 'employee', recordId: id, employeeId: id, description: `Tạo hồ sơ nhân viên: ${d.full_name}`, newValues: d });
-  res.status(201).json({ id });
+  res.status(201).json({ id, _id: created?._id?.toString?.() || d._id?.toString?.() });
 });
 
 router.put('/:id', can('employee.update'), async (req, res) => {
