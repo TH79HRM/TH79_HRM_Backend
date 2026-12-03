@@ -151,7 +151,7 @@ router.get('/files/:id', can('contract.view'), async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
-router.delete('/files/:id', can('contract.upload'), async (req, res, next) => {
+router.delete('/files/:id', can('contract.manage'), async (req, res, next) => {
   try {
     const file = await EmployeeContractFiles.findOne({ id: Number(req.params.id) }).lean();
     if (!file) return res.status(404).json({ message: 'Không tìm thấy file hợp đồng.' });

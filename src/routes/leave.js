@@ -22,7 +22,8 @@ router.get('/types', async (req, res, next) => {
 
 router.get('/balance', async (req, res, next) => {
   try {
-    const empId = Number(req.query.employee_id || req.auth?.user?.employee_id || 0);
+    const canViewOthers = hasPermission(req.auth, 'attendance.view') || hasPermission(req.auth, 'attendance.manage') || hasPermission(req.auth, 'employee.update');
+    const empId = Number((canViewOthers && req.query.employee_id) ? req.query.employee_id : (req.auth?.user?.employee_id || 0));
     if (!empId) return res.json({ year: vnNowParts().year, annual_quota: 12, used_annual: 0, remaining_annual: 12 });
     const balance = await getEmployeeLeaveBalance(empId, Number(req.query.year || vnNowParts().year));
     res.json(balance);
@@ -170,6 +171,9 @@ router.post('/requests/:id/review', anyPermission('attendance.manage', 'employee
     const id = Number(req.params.id);
     const existing = await LeaveRequests.findOne({ id: { $in: idVariants(id) }, status: 'pending' }).lean();
     if (!existing) return res.status(404).json({ message: 'Đơn không tồn tại hoặc đã được xử lý.' });
+    if (Number(req.auth?.user?.employee_id) === Number(existing.employee_id) && !req.auth?.isSuperAdmin) {
+      return res.status(403).json({ message: 'Không thể tự duyệt đơn của chính mình.' });
+    }
 
     const status = req.body.status;
     let approvedRow = existing;

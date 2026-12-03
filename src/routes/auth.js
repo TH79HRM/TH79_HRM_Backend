@@ -6,9 +6,21 @@ import { env } from '../config/env.js';
 import { permissionSnapshot } from '../services/permissionService.js';
 import { audit } from '../services/auditService.js';
 import { requireAuth } from '../middleware/auth.js';
+import { refreshRateLimiter, sensitiveAuthRateLimiter } from '../middleware/rateLimit.js';
 import { idVariants } from '../utils/legacyId.js';
 
 const router = Router();
+const ACCESS_COOKIE_MAX_AGE = 15 * 60 * 1000;
+const REFRESH_COOKIE_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
+
+function cookieBaseOptions() {
+  return {
+    httpOnly: true,
+    sameSite: env.cookieSameSite,
+    secure: env.cookieSecure,
+    domain: env.cookieDomain
+  };
+}
 
 function authSubject(user) {
   return user?._id ? String(user._id) : (user?.id !== undefined ? String(user.id) : null);
@@ -42,14 +54,51 @@ async function passwordMatches(user, password) {
   return bcrypt.compare(password, formattedHash);
 }
 
-function setAuthCookie(res, token) {
-  res.cookie('th79_token', token, {
-    httpOnly: true,
-    sameSite: env.cookieSameSite,
-    secure: env.cookieSecure,
-    domain: env.cookieDomain,
-    maxAge: 12 * 60 * 60 * 1000
-  });
+function issueAuthCookies(res, uid, authVersion) {
+  const base = cookieBaseOptions();
+  const accessToken = jwt.sign({ uid, authVersion, type: 'access' }, env.jwtSecret, { expiresIn: env.accessTokenExpiresIn });
+  const refreshToken = jwt.sign({ uid, authVersion, type: 'refresh' }, env.jwtSecret, { expiresIn: env.refreshTokenExpiresIn });
+  res.cookie('th79_token', accessToken, { ...base, maxAge: ACCESS_COOKIE_MAX_AGE });
+  res.cookie('th79_refresh', refreshToken, { ...base, maxAge: REFRESH_COOKIE_MAX_AGE });
+}
+
+function clearAuthCookies(res) {
+  const base = cookieBaseOptions();
+  res.clearCookie('th79_token', base);
+  res.clearCookie('th79_refresh', base);
+}
+
+function extractAccessToken(req) {
+  return req.cookies?.th79_token || (
+    req.headers.authorization?.startsWith('Bearer ')
+      ? req.headers.authorization.slice(7)
+      : null
+  );
+}
+
+async function verifyActiveSession(token, expectedType) {
+  if (!token) return null;
+  try {
+    const payload = jwt.verify(token, env.jwtSecret);
+    if (payload?.type !== expectedType || !payload?.uid) return null;
+    const snapshot = await permissionSnapshot(payload.uid);
+    const authVersion = Number(snapshot?.user?.auth_version || 0);
+    if (!isActive(snapshot?.user) || Number(payload.authVersion || 0) !== authVersion) return null;
+    return snapshot;
+  } catch {
+    return null;
+  }
+}
+
+function verifyTokenIgnoringExpiration(token, expectedType) {
+  if (!token) return null;
+  try {
+    const payload = jwt.verify(token, env.jwtSecret, { ignoreExpiration: true });
+    if (payload?.type !== expectedType || !payload?.uid) return null;
+    return payload;
+  } catch {
+    return null;
+  }
 }
 
 router.post('/login', async (req, res, next) => {
@@ -97,8 +146,7 @@ router.post('/login', async (req, res, next) => {
     const uid = authSubject(user);
     if (!uid) return res.status(500).json({ message: 'Tài khoản thiếu định danh đăng nhập.' });
 
-    const token = jwt.sign({ uid, authVersion: Number(user.auth_version || 0) }, env.jwtSecret, { expiresIn: env.jwtExpiresIn });
-    setAuthCookie(res, token);
+    issueAuthCookies(res, uid, Number(user.auth_version || 0));
 
     req.auth = snapshot;
     await audit(req, {
@@ -106,17 +154,40 @@ router.post('/login', async (req, res, next) => {
       description: 'Đăng nhập hệ thống thành công'
     });
 
-    return res.json({ user: safeAuth(snapshot), token });
+    return res.json({ user: safeAuth(snapshot) });
   } catch (error) { next(error); }
 });
 
-router.post('/logout', requireAuth, async (req, res) => {
-  await audit(req, {
-    module: 'auth', action: 'logout', recordType: 'user', recordId: req.auth?.user?.id ?? null,
-    description: 'Đăng xuất khỏi hệ thống'
-  });
-  res.clearCookie('th79_token', { httpOnly: true, sameSite: env.cookieSameSite, secure: env.cookieSecure, domain: env.cookieDomain });
-  res.json({ ok: true });
+router.post('/refresh', refreshRateLimiter, async (req, res) => {
+  const refreshToken = req.cookies?.th79_refresh;
+  const snapshot = await verifyActiveSession(refreshToken, 'refresh');
+  const uid = authSubject(snapshot?.user);
+  if (!snapshot || !uid) {
+    clearAuthCookies(res);
+    return res.status(401).json({ message: 'Phiên đăng nhập đã hết hạn hoặc không hợp lệ.' });
+  }
+  issueAuthCookies(res, uid, Number(snapshot.user.auth_version || 0));
+  return res.json({ ok: true, user: safeAuth(snapshot) });
+});
+
+router.post('/logout', async (req, res) => {
+  const payload = verifyTokenIgnoringExpiration(extractAccessToken(req), 'access')
+    || verifyTokenIgnoringExpiration(req.cookies?.th79_refresh, 'refresh');
+  if (payload?.uid) {
+    try {
+      const snapshot = await permissionSnapshot(payload.uid);
+      if (snapshot?.user?._id && Number(payload.authVersion || 0) === Number(snapshot.user.auth_version || 0)) {
+        await Users.updateOne({ _id: snapshot.user._id }, { $inc: { auth_version: 1 }, $set: { updated_at: new Date() } });
+        req.auth = snapshot;
+        await audit(req, {
+          module: 'auth', action: 'logout', recordType: 'user', recordId: snapshot.user.id ?? null,
+          description: 'Đăng xuất khỏi hệ thống'
+        });
+      }
+    } catch {}
+  }
+  clearAuthCookies(res);
+  return res.json({ ok: true });
 });
 
 
@@ -125,46 +196,25 @@ router.post('/logout', requireAuth, async (req, res) => {
 // prevents a harmless pre-login session check from appearing as a console
 // error while still keeping every protected API behind requireAuth.
 router.get('/session', async (req, res) => {
-  const token = req.cookies?.th79_token || (
-    req.headers.authorization?.startsWith('Bearer ')
-      ? req.headers.authorization.slice(7)
-      : null
-  );
-
-  if (!token) {
-    return res.json({ authenticated: false, user: null });
+  const accessSnapshot = await verifyActiveSession(extractAccessToken(req), 'access');
+  if (accessSnapshot) {
+    return res.json({ authenticated: true, user: safeAuth(accessSnapshot) });
   }
 
-  try {
-    const payload = jwt.verify(token, env.jwtSecret);
-    const snapshot = await permissionSnapshot(payload.uid);
-
-    const authVersion = Number(snapshot?.user?.auth_version || 0);
-    if (!isActive(snapshot?.user) || Number(payload.authVersion || 0) !== authVersion) {
-      res.clearCookie('th79_token', {
-        httpOnly: true,
-        sameSite: env.cookieSameSite,
-        secure: env.cookieSecure,
-        domain: env.cookieDomain
-      });
-      return res.json({ authenticated: false, user: null });
-    }
-
-    return res.json({ authenticated: true, user: safeAuth(snapshot) });
-  } catch {
-    res.clearCookie('th79_token', {
-      httpOnly: true,
-      sameSite: env.cookieSameSite,
-      secure: env.cookieSecure,
-      domain: env.cookieDomain
-    });
-    return res.json({ authenticated: false, user: null });
+  const refreshSnapshot = await verifyActiveSession(req.cookies?.th79_refresh, 'refresh');
+  const uid = authSubject(refreshSnapshot?.user);
+  if (refreshSnapshot && uid) {
+    issueAuthCookies(res, uid, Number(refreshSnapshot.user.auth_version || 0));
+    return res.json({ authenticated: true, user: safeAuth(refreshSnapshot) });
   }
+
+  clearAuthCookies(res);
+  return res.json({ authenticated: false, user: null });
 });
 
 router.get('/me', requireAuth, (req, res) => res.json({ user: safeAuth(req.auth) }));
 
-router.post('/change-password', requireAuth, async (req, res, next) => {
+router.post('/change-password', sensitiveAuthRateLimiter, requireAuth, async (req, res, next) => {
   try {
     const currentPassword = String(req.body?.current_password || '').trim();
     const newPassword = String(req.body?.new_password || '').trim();
@@ -202,14 +252,13 @@ router.post('/change-password', requireAuth, async (req, res, next) => {
       }
     );
 
-    const token = jwt.sign({ uid: authSubject(user), authVersion }, env.jwtSecret, { expiresIn: env.jwtExpiresIn });
-    setAuthCookie(res, token);
+    issueAuthCookies(res, authSubject(user), authVersion);
     req.auth = { ...req.auth, user: updatedUser };
     await audit(req, {
       module: 'auth', action: 'password_change', recordType: 'user', recordId: user.id ?? null,
       description: 'Người dùng tự đổi mật khẩu'
     });
-    return res.json({ user: safeAuth(req.auth), token });
+    return res.json({ user: safeAuth(req.auth) });
   } catch (error) { next(error); }
 });
 

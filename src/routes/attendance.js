@@ -11,6 +11,7 @@ import {
   WorkShifts
 } from '../models/raw.js';
 import { anyPermission, can } from '../middleware/auth.js';
+import { hasPermission } from '../services/permissionService.js';
 import { nextId } from '../utils/id.js';
 import { audit } from '../services/auditService.js';
 import { employeeById, enrichEmployees } from '../services/employeeService.js';
@@ -892,7 +893,8 @@ router.get('/adjustments', anyPermission('attendance.view', 'employee.update'), 
 
 router.post('/adjustments', async (req, res, next) => {
   try {
-    const empId = Number(req.auth?.user?.employee_id || req.body.employee_id || 0);
+    const canManage = hasPermission(req.auth, 'attendance.manage');
+    const empId = Number((canManage && req.body.employee_id) ? req.body.employee_id : (req.auth?.user?.employee_id || 0));
     if (!empId) return res.status(400).json({ message: 'Tài khoản chưa liên kết nhân viên.' });
     const work_date = String(req.body.work_date || '');
     const requestedCheckIn = String(req.body.requested_check_in || '');

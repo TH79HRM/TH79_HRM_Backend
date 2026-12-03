@@ -306,6 +306,8 @@ router.get('/', can('employee.view'), async (req, res) => {
 router.get('/:id', can('employee.view'), async (req, res) => {
   const employee = await employeeById(req.params.id);
   if (!employee) return res.status(404).json({ message: 'Không tìm thấy nhân viên.' });
+  const canViewSensitive = hasPermission(req.auth, 'employee.sensitive.view');
+  const canViewSalary = hasPermission(req.auth, 'payroll.view') || canViewSensitive;
   // Query related collections by the recovered legacy employee ID, not by a
   // possibly Mongo ObjectId URL. This prevents cross-employee data leaks and
   // incorrect document/history counts on migrated databases.
@@ -317,7 +319,9 @@ router.get('/:id', can('employee.view'), async (req, res) => {
     EmployeeStatusHistory.find({ employee_id: { $in: employeeIds } }).sort({ effective_date: -1, id: -1 }).lean(),
     getLookupRows('document_types'),
     ContractTypes.find({}).lean(),
-    SalaryProfiles.find({ employee_id: { $in: employeeIds } }).sort({ effective_from: -1, id: -1 }).lean(),
+    canViewSalary
+      ? SalaryProfiles.find({ employee_id: { $in: employeeIds } }).sort({ effective_from: -1, id: -1 }).lean()
+      : Promise.resolve([]),
     EmployeeDecisions.find({ employee_id: { $in: employeeIds } }).sort({ effective_date: -1, decision_date: -1, id: -1 }).lean()
   ]);
 
@@ -345,8 +349,10 @@ router.get('/:id', can('employee.view'), async (req, res) => {
   const filesByDoc = groupByLegacyForeignKey(docFiles, 'employee_document_id');
   const filesByContract = groupByLegacyForeignKey(contractFiles, 'employee_contract_id');
 
+  const safeEmployee = canViewSensitive ? employee : omitSensitiveEmployeeFields(employee);
+
   res.json({
-    employee,
+    employee: safeEmployee,
     documents: safeDocuments.map(d => {
       const review = reviewsByDoc.get(String(Number(d.id)));
       return {
@@ -364,7 +370,7 @@ router.get('/:id', can('employee.view'), async (req, res) => {
     })),
     history: history.map(h => ({ ...h, id: h.id ?? h._id?.toString?.() ?? h._id })),
     contractTypes: safeContractTypes,
-    salaryProfiles: salaryProfiles.map(x => ({ ...x, id: x.id ?? x._id?.toString?.() ?? x._id })),
+    salaryProfiles: canViewSalary ? salaryProfiles.map(x => ({ ...x, id: x.id ?? x._id?.toString?.() ?? x._id })) : [],
     decisions: decisions.map(x => ({ ...x, id: x.id ?? x._id?.toString?.() ?? x._id }))
   });
 });
@@ -469,6 +475,22 @@ function toDate(v) {
 function findName(rows, key, value) {
   const n = String(value || '').trim().toLowerCase();
   return rows.find(x => String(x[key] || '').trim().toLowerCase() === n)?.id || null;
+}
+
+function omitSensitiveEmployeeFields(employee) {
+  const {
+    identity_number,
+    bank_account_number,
+    bank_name,
+    social_insurance_number,
+    social_insurance_raw,
+    tax_code,
+    permanent_address,
+    current_address,
+    date_of_birth,
+    ...safe
+  } = employee;
+  return safe;
 }
 
 function groupByLegacyForeignKey(rows, key) {

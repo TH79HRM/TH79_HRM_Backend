@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { can } from '../middleware/auth.js';
 import {
   Employees, EmployeeContracts, EmployeeStatusHistory, OnboardingCases, OnboardingTasks,
   EmployeeChangeRequests, AttendanceRecords, LeaveRequests, AttendanceAdjustments
@@ -18,7 +19,7 @@ function dateSortKey(value) {
   return Number.isFinite(ts) ? ts : -Infinity;
 }
 
-router.get('/', async (req, res) => {
+router.get('/', can('dashboard.view'), async (req, res) => {
   const todayStr = vnNowParts().dateStr;
   const [
     allEmployees,

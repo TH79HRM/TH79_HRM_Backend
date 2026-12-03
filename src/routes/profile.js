@@ -108,8 +108,10 @@ router.get('/avatar/:name', async (req, res, next) => {
     const cloudUrl = user.avatar_cloudinary_secure_url || (/^https?:\/\//i.test(String(user.avatar_path || '')) ? user.avatar_path : null);
     if (cloudUrl) return res.redirect(302, cloudUrl);
 
-    const p = path.join(legacyDir, path.basename(req.params.name));
-    if (fs.existsSync(p)) return res.sendFile(p);
+    if (user.avatar_path) {
+      const p = path.join(legacyDir, path.basename(user.avatar_path));
+      if (fs.existsSync(p)) return res.sendFile(p);
+    }
     return res.status(404).end();
   } catch (error) { next(error); }
 });

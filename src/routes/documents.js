@@ -154,7 +154,7 @@ router.get('/file/:id', anyPermission('document.view', 'employee.view'), async (
   } catch (error) { next(error); }
 });
 
-router.post('/review', can('document.view'), async (req, res) => {
+router.post('/review', anyPermission('document.upload', 'employee.update'), async (req, res) => {
   const docId = Number(req.body.employee_document_id);
   const status = String(req.body.status || '');
   assertValid(Number.isSafeInteger(docId)&&docId>0,'Mã hồ sơ không hợp lệ.');

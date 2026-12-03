@@ -521,6 +521,9 @@ router.put('/users/:id', can('user.manage'), async (req, res, next) => {
   try {
     const target = await Users.findOne(userLookupFilter(req.params.id));
     if (!target) return res.status(404).json({ message: 'Không tìm thấy tài khoản.' });
+    if (Number(target.is_super_admin) === 1 && !req.auth?.isSuperAdmin) {
+      return res.status(403).json({ message: 'Chỉ Super Admin được phép chỉnh sửa tài khoản Super Admin.' });
+    }
 
     const username = String(req.body.username || target.username || '').trim();
     const email = String(req.body.email || '').trim() || null;
@@ -559,7 +562,14 @@ router.put('/users/:id', can('user.manage'), async (req, res, next) => {
     }
 
     await Users.updateOne({ _id: target._id }, { $set: set });
+    let shouldRevokeSessions = requestedStatus !== 'active';
     if (Array.isArray(req.body.role_ids)) {
+      const existingRoleLinks = await UserRoles.find({ user_id: { $in: idVariants(legacyId) } }).lean();
+      const prevRoleIds = [...new Set(existingRoleLinks.map(r => Number(r.role_id)).filter(Number.isFinite))].sort((a, b) => a - b);
+      const nextRoleIds = [...new Set(req.body.role_ids.map(Number).filter(Number.isFinite))].sort((a, b) => a - b);
+      if (prevRoleIds.length !== nextRoleIds.length || prevRoleIds.some((id, idx) => id !== nextRoleIds[idx])) {
+        shouldRevokeSessions = true;
+      }
       await UserRoles.deleteMany({ user_id: { $in: idVariants(legacyId) } });
       if (req.body.role_ids.length) {
         await UserRoles.insertMany(req.body.role_ids.map(r => ({ user_id: legacyId, role_id: Number(r) })));
@@ -572,9 +582,18 @@ router.put('/users/:id', can('user.manage'), async (req, res, next) => {
       const permissionIds = entries.map(([permissionId]) => Number(permissionId));
       const permissions = permissionIds.length ? await Permissions.find({ id: { $in: permissionIds } }).select({ id: 1 }).lean() : [];
       assertValid(permissions.length === new Set(permissionIds).size, 'Có quyền không tồn tại hoặc bị chọn lặp.');
+      const existingOverrides = await UserPermissions.find({ user_id: { $in: idVariants(legacyId) } }).lean();
+      const prevOverridePairs = existingOverrides.map(o => `${Number(o.permission_id)}:${o.access_mode}`).sort();
+      const nextOverridePairs = entries.map(([permission_id, access_mode]) => `${Number(permission_id)}:${access_mode}`).sort();
+      if (prevOverridePairs.length !== nextOverridePairs.length || prevOverridePairs.some((pair, idx) => pair !== nextOverridePairs[idx])) {
+        shouldRevokeSessions = true;
+      }
       await UserPermissions.deleteMany({ user_id: { $in: idVariants(legacyId) } });
       const docs = entries.map(([permission_id, access_mode]) => ({ user_id: legacyId, permission_id: Number(permission_id), access_mode, created_at: new Date() }));
       if (docs.length) await UserPermissions.insertMany(docs);
+    }
+    if (shouldRevokeSessions && !trimmedPassword) {
+      await Users.updateOne({ _id: target._id }, { $inc: { auth_version: 1 }, $set: { updated_at: new Date() } });
     }
 
     await audit(req, {
@@ -591,6 +610,9 @@ router.post('/users/:id/reset-password', can('user.manage'), async (req, res, ne
   try {
     const target = await Users.findOne(userLookupFilter(req.params.id));
     if (!target) return res.status(404).json({ message: 'Không tìm thấy tài khoản.' });
+    if (Number(target.is_super_admin) === 1 && !req.auth?.isSuperAdmin) {
+      return res.status(403).json({ message: 'Chỉ Super Admin được phép đặt lại mật khẩu tài khoản Super Admin.' });
+    }
     if (sameUser(target, req.auth?.user)) {
       return res.status(400).json({ message: 'Hãy dùng chức năng đổi mật khẩu cá nhân để thay đổi mật khẩu của chính bạn.' });
     }
@@ -624,6 +646,9 @@ router.delete('/users/:id', can('user.manage'), async (req, res, next) => {
   try {
     const target = await Users.findOne(userLookupFilter(req.params.id));
     if (!target) return res.status(404).json({ message: 'Không tìm thấy tài khoản.' });
+    if (Number(target.is_super_admin) === 1 && !req.auth?.isSuperAdmin) {
+      return res.status(403).json({ message: 'Chỉ Super Admin được phép xóa tài khoản Super Admin.' });
+    }
     if (sameUser(target, req.auth?.user)) {
       return res.status(400).json({ message: 'Không thể xóa tài khoản đang đăng nhập.' });
     }
