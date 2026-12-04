@@ -13,20 +13,22 @@ import { enrichEmployees, employeeById } from '../services/employeeService.js';
 import { canAccessContractFile } from '../services/essHelpers.js';
 import { assertValid, isValidDate, isValidNumber } from '../utils/validation.js';
 import {
-  cloudinaryAssetFields,
-  cloudinaryFolder,
-  destroyCloudinaryAsset,
   privateAssetUrl,
-  sanitizeAssetPart,
-  uploadBuffer
+  sanitizeAssetPart
 } from '../services/cloudinaryService.js';
+import {
+  deleteStoredAsset,
+  isAllowedUploadFile,
+  streamGridFsFile,
+  uploadBufferToStorage
+} from '../services/gridfsStorage.js';
 
 const router = Router();
 const legacyDir = path.resolve(process.cwd(), env.uploadDir);
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 20 * 1024 * 1024 },
-  fileFilter: (req, file, cb) => cb(null, /^(image\/(png|jpeg|webp)|application\/pdf)$/.test(file.mimetype))
+  fileFilter: (req, file, cb) => cb(null, isAllowedUploadFile(file, { allowPdf: true }))
 });
 
 router.get('/types', can('contract.view'), async (req, res) => res.json({ items: await ContractTypes.find({ status: 'active' }).sort({ id: 1 }).lean() }));
@@ -99,16 +101,17 @@ router.post('/:id/files', can('contract.upload'), upload.single('file'), async (
 
     const id = await nextId('employee_contract_files');
     const originalBase = sanitizeAssetPart(path.parse(req.file.originalname).name, 'contract');
-    const result = await uploadBuffer(req.file.buffer, {
+    const stored = await uploadBufferToStorage(req.file.buffer, {
       resourceType: 'image',
       deliveryType: 'authenticated',
-      folder: cloudinaryFolder('contracts', `employee-${contract.employee_id}`),
+      folder: `${env.cloudinaryFolder}/contracts/employee-${contract.employee_id}`,
       publicId: `contract-${contract.id}-${id}-${originalBase}-${Date.now()}`,
+      originalName: req.file.originalname,
+      mimeType: req.file.mimetype,
       context: `employee_id=${contract.employee_id}|contract_id=${contract.id}|file_id=${id}`,
       tags: ['th79-hrm', 'contract']
     });
 
-    const cloud = cloudinaryAssetFields(result, { deliveryType: 'authenticated' });
     await EmployeeContractFiles.create({
       id,
       employee_contract_id: contract.id,
@@ -116,13 +119,13 @@ router.post('/:id/files', can('contract.upload'), upload.single('file'), async (
       file_path: null,
       mime_type: req.file.mimetype,
       file_size: req.file.size,
-      ...cloud,
+      ...stored.fields,
       uploaded_by: req.auth.user.id,
       created_at: new Date()
     });
 
-    await audit(req, { module: 'contracts', action: 'upload', recordType: 'contract_file', recordId: id, employeeId: contract.employee_id, description: `Tải file hợp đồng lên Cloudinary: ${req.file.originalname}` });
-    return res.status(201).json({ id, storageProvider: 'cloudinary', protected: true });
+    await audit(req, { module: 'contracts', action: 'upload', recordType: 'contract_file', recordId: id, employeeId: contract.employee_id, description: `Tải file hợp đồng (${stored.provider === 'cloudinary' ? 'Cloudinary' : 'MongoDB'}): ${req.file.originalname}` });
+    return res.status(201).json({ id, storageProvider: stored.provider, protected: true });
   } catch (error) { next(error); }
 });
 
@@ -146,6 +149,15 @@ router.get('/files/:id', async (req, res, next) => {
 
     if (!canAccessContractFile(req.auth, contract)) {
       return res.status(403).json({ message: 'Bạn chỉ được xem tệp hợp đồng của chính mình.' });
+    }
+
+    if (file.storage_provider === 'gridfs' && file.gridfs_file_id) {
+      return streamGridFsFile(res, {
+        fileId: file.gridfs_file_id,
+        mimeType: file.mime_type,
+        originalName: file.original_name,
+        attachment: String(req.query.download || '') === '1'
+      });
     }
 
     if (file.storage_provider === 'cloudinary' && file.cloudinary_public_id) {
@@ -179,12 +191,8 @@ router.delete('/files/:id', can('contract.manage'), async (req, res, next) => {
     const file = await EmployeeContractFiles.findOne({ id: Number(req.params.id) }).lean();
     if (!file) return res.status(404).json({ message: 'Không tìm thấy file hợp đồng.' });
 
-    if (file.storage_provider === 'cloudinary' && file.cloudinary_public_id) {
-      await destroyCloudinaryAsset({
-        publicId: file.cloudinary_public_id,
-        resourceType: file.cloudinary_resource_type || 'image',
-        deliveryType: file.cloudinary_delivery_type || 'authenticated'
-      });
+    if ((file.storage_provider === 'cloudinary' && file.cloudinary_public_id) || (file.storage_provider === 'gridfs' && file.gridfs_file_id)) {
+      await deleteStoredAsset(file);
     } else if (file.file_path) {
       const p = path.join(legacyDir, path.basename(file.file_path));
       if (fs.existsSync(p)) fs.unlinkSync(p);

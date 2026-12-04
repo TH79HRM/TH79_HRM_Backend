@@ -6,19 +6,22 @@ import { Users } from '../models/raw.js';
 import { env } from '../config/env.js';
 import { audit } from '../services/auditService.js';
 import {
-  cloudinaryAssetFields,
-  cloudinaryFolder,
   destroyCloudinaryAsset,
-  sanitizeAssetPart,
-  uploadBuffer
+  sanitizeAssetPart
 } from '../services/cloudinaryService.js';
+import {
+  deleteGridFsFile,
+  isAllowedUploadFile,
+  streamGridFsFile,
+  uploadBufferToStorage
+} from '../services/gridfsStorage.js';
 
 const router = Router();
 const legacyDir = path.resolve(process.cwd(), env.uploadDir);
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 },
-  fileFilter: (req, file, cb) => cb(null, /^image\/(png|jpeg|webp)$/.test(file.mimetype))
+  fileFilter: (req, file, cb) => cb(null, isAllowedUploadFile(file, { allowPdf: false }))
 });
 
 const userFilter = authUser => authUser?._id ? { _id: authUser._id } : { id: Number(authUser?.id) };
@@ -31,11 +34,13 @@ router.post('/avatar', upload.single('avatar'), async (req, res, next) => {
     if (!user) return res.status(404).json({ message: 'Không tìm thấy tài khoản.' });
 
     const userKey = sanitizeAssetPart(user.id ?? user._id, 'user');
-    const result = await uploadBuffer(req.file.buffer, {
+    const stored = await uploadBufferToStorage(req.file.buffer, {
       resourceType: 'image',
       deliveryType: 'upload',
-      folder: cloudinaryFolder('avatars'),
+      folder: `${env.cloudinaryFolder}/avatars`,
       publicId: `user-${userKey}-${Date.now()}`,
+      originalName: req.file.originalname,
+      mimeType: req.file.mimetype,
       context: `user_id=${userKey}|kind=avatar`,
       tags: ['th79-hrm', 'avatar']
     });
@@ -47,19 +52,27 @@ router.post('/avatar', upload.single('avatar'), async (req, res, next) => {
         deliveryType: user.avatar_cloudinary_delivery_type || 'upload'
       });
     }
+    if (user.avatar_gridfs_file_id) {
+      await deleteGridFsFile(user.avatar_gridfs_file_id);
+    }
 
-    const cloud = cloudinaryAssetFields(result, { deliveryType: 'upload' });
+    const version = stored.result?.version || Date.now();
+    const avatarUrl = stored.provider === 'cloudinary'
+      ? stored.result.secure_url
+      : `/api/profile/avatar?v=${version}`;
     await Users.updateOne(userFilter(user), {
       $set: {
-        avatar_path: result.secure_url,
-        avatar_storage_provider: 'cloudinary',
-        avatar_cloudinary_public_id: cloud.cloudinary_public_id,
-        avatar_cloudinary_asset_id: cloud.cloudinary_asset_id,
-        avatar_cloudinary_secure_url: cloud.cloudinary_secure_url,
-        avatar_cloudinary_resource_type: cloud.cloudinary_resource_type,
-        avatar_cloudinary_delivery_type: cloud.cloudinary_delivery_type,
-        avatar_cloudinary_format: cloud.cloudinary_format,
-        avatar_cloudinary_version: cloud.cloudinary_version,
+        avatar_path: avatarUrl,
+        avatar_storage_provider: stored.provider,
+        avatar_gridfs_file_id: stored.fields.gridfs_file_id || null,
+        avatar_mime_type: req.file.mimetype,
+        avatar_cloudinary_public_id: stored.fields.cloudinary_public_id,
+        avatar_cloudinary_asset_id: stored.fields.cloudinary_asset_id,
+        avatar_cloudinary_secure_url: stored.fields.cloudinary_secure_url,
+        avatar_cloudinary_resource_type: stored.fields.cloudinary_resource_type,
+        avatar_cloudinary_delivery_type: stored.fields.cloudinary_delivery_type,
+        avatar_cloudinary_format: stored.fields.cloudinary_format,
+        avatar_cloudinary_version: stored.fields.cloudinary_version,
         updated_at: new Date()
       }
     });
@@ -69,13 +82,13 @@ router.post('/avatar', upload.single('avatar'), async (req, res, next) => {
       action: 'update',
       recordType: 'user_avatar',
       recordId: user.id ?? String(user._id),
-      description: 'Cập nhật ảnh đại diện tài khoản lên Cloudinary'
+      description: `Cập nhật ảnh đại diện tài khoản (${stored.provider === 'cloudinary' ? 'Cloudinary' : 'MongoDB'})`
     });
 
     return res.json({
-      avatarUrl: result.secure_url,
-      avatarVersion: result.version,
-      storageProvider: 'cloudinary'
+      avatarUrl,
+      avatarVersion: version,
+      storageProvider: stored.provider
     });
   } catch (error) { next(error); }
 });
@@ -85,6 +98,15 @@ router.get('/avatar', async (req, res, next) => {
   try {
     const user = await Users.findOne(userFilter(req.auth.user)).lean();
     if (!user) return res.status(404).end();
+
+    if (user.avatar_storage_provider === 'gridfs' && user.avatar_gridfs_file_id) {
+      return streamGridFsFile(res, {
+        fileId: user.avatar_gridfs_file_id,
+        mimeType: user.avatar_mime_type || 'image/png',
+        originalName: 'avatar',
+        attachment: false
+      });
+    }
 
     const cloudUrl = user.avatar_cloudinary_secure_url || (/^https?:\/\//i.test(String(user.avatar_path || '')) ? user.avatar_path : null);
     if (cloudUrl) return res.redirect(302, cloudUrl);
@@ -104,6 +126,15 @@ router.get('/avatar/:name', async (req, res, next) => {
   try {
     const user = await Users.findOne(userFilter(req.auth.user)).lean();
     if (!user) return res.status(404).end();
+
+    if (user.avatar_storage_provider === 'gridfs' && user.avatar_gridfs_file_id) {
+      return streamGridFsFile(res, {
+        fileId: user.avatar_gridfs_file_id,
+        mimeType: user.avatar_mime_type || 'image/png',
+        originalName: 'avatar',
+        attachment: false
+      });
+    }
 
     const cloudUrl = user.avatar_cloudinary_secure_url || (/^https?:\/\//i.test(String(user.avatar_path || '')) ? user.avatar_path : null);
     if (cloudUrl) return res.redirect(302, cloudUrl);
@@ -128,11 +159,16 @@ router.delete('/avatar', async (req, res, next) => {
         deliveryType: user.avatar_cloudinary_delivery_type || 'upload'
       });
     }
+    if (user.avatar_gridfs_file_id) {
+      await deleteGridFsFile(user.avatar_gridfs_file_id);
+    }
 
     await Users.updateOne(userFilter(user), {
       $set: {
         avatar_path: null,
         avatar_storage_provider: null,
+        avatar_gridfs_file_id: null,
+        avatar_mime_type: null,
         avatar_cloudinary_public_id: null,
         avatar_cloudinary_asset_id: null,
         avatar_cloudinary_secure_url: null,
