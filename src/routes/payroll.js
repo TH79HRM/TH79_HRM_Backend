@@ -13,7 +13,7 @@ import {
 import { can } from '../middleware/auth.js';
 import { nextId, nextIds } from '../utils/id.js';
 import { audit } from '../services/auditService.js';
-import { enrichEmployees, employeeById } from '../services/employeeService.js';
+import { enrichEmployees, employeeById, employeesByIds } from '../services/employeeService.js';
 import { getLookupMaps } from '../services/lookupCache.js';
 import { hasPermission } from '../services/permissionService.js';
 import { getByLegacyId, idVariants } from '../utils/legacyId.js';
@@ -182,6 +182,9 @@ function formatItemForClient(item, employee = null, canViewSensitive = false) {
   return {
     ...cleanItem,
     ...payslipFeedbackFields(cleanItem),
+    employee_name: employee?.full_name || cleanItem.employee_name || null,
+    employee_code: employee?.employee_code || cleanItem.employee_code || null,
+    employee_route_id: employee?._id?.toString?.() || cleanItem.employee_object_id || (employee?.id != null ? String(employee.id) : null),
     manage_id: item._id?.toString?.(),
     has_previous_snapshot: Boolean(previous_snapshot && Object.keys(previous_snapshot).length > 0),
     position_name: employee?.position_name || null,
@@ -419,25 +422,13 @@ router.get('/periods/:id', can('payroll.view'), async (req, res, next) => {
     const employeeIds = [...new Set(items.map(x => Number(x.employee_id)).filter(Number.isFinite))];
     const canViewSensitive = hasPermission(req.auth, 'employee.sensitive.view');
 
-    // Batch-load employees + branches/departments/positions lookups + settings in 1 parallel Promise.all
-    const [rawEmployees, lookupMaps, settings] = await Promise.all([
-      employeeIds.length ? Employees.find({ id: { $in: employeeIds.flatMap(idVariants) } }).lean() : [],
-      getLookupMaps(),
+    // Batch-load employees (supporting both legacy numeric `id` and migrated docs without `id`) + settings
+    const [employees, settings] = await Promise.all([
+      employeesByIds(employeeIds, { includeDeleted: true }),
       getSettings({ month: period.salary_month, year: period.salary_year })
     ]);
 
-    const employeeMap = new Map();
-    for (const raw of rawEmployees) {
-      const hydrated = hydrateLegacyId('employees', raw);
-      const enriched = {
-        ...hydrated,
-        branch_name: getByLegacyId(lookupMaps.branch, hydrated.branch_id)?.branch_name || null,
-        department_name: getByLegacyId(lookupMaps.department, hydrated.department_id)?.department_name || null,
-        position_name: getByLegacyId(lookupMaps.position, hydrated.position_id)?.position_name || null,
-        contract_status_name: getByLegacyId(lookupMaps.status, hydrated.contract_status_id)?.status_name || null
-      };
-      employeeMap.set(Number(enriched.id), enriched);
-    }
+    const employeeMap = new Map(employees.map(emp => [Number(emp.id), emp]));
 
     res.json({
       period: formatPeriodSummary(period, items),
@@ -678,10 +669,7 @@ router.post('/periods/:id/sync-attendance', can('payroll.manage'), async (req, r
 
     const sheetByEmp = new Map(sheet.items.map(x => [Number(x.employee_id), x]));
     const empIds = [...new Set(items.map(x => Number(x.employee_id)).filter(Number.isFinite))];
-    const rawEmployees = empIds.length
-      ? await Employees.find({ id: { $in: empIds.flatMap(idVariants) } }).lean()
-      : [];
-    const employees = await enrichEmployees(rawEmployees);
+    const employees = await employeesByIds(empIds, { includeDeleted: true });
     const em = new Map(employees.map(x => [Number(x.id), x]));
 
     const now = new Date();
@@ -753,10 +741,7 @@ router.post('/periods/:id/recalculate', can('payroll.manage'), async (req, res, 
       PayrollItems.find({ payroll_period_id: { $in: idVariants(period.id) } }).lean()
     ]);
     const empIds = [...new Set(items.map(x => Number(x.employee_id)).filter(Number.isFinite))];
-    const rawEmployees = empIds.length
-      ? await Employees.find({ id: { $in: empIds.flatMap(idVariants) } }).lean()
-      : [];
-    const employees = await enrichEmployees(rawEmployees);
+    const employees = await employeesByIds(empIds, { includeDeleted: true });
     const em = new Map(employees.map(x => [Number(x.id), x]));
 
     const now = new Date();
@@ -1014,15 +999,8 @@ router.get('/periods/:id/export-bank', can('payroll.view'), async (req, res, nex
       .sort({ id: 1 })
       .lean();
     const empIds = [...new Set(items.map(x => Number(x.employee_id)).filter(Number.isFinite))];
-    const rawEmployees = empIds.length
-      ? await Employees.find({ id: { $in: empIds.flatMap(idVariants) } }).lean()
-      : [];
-    const empMap = new Map(
-      rawEmployees.map(raw => {
-        const hydrated = hydrateLegacyId('employees', raw);
-        return [Number(hydrated.id), hydrated];
-      })
-    );
+    const employees = await employeesByIds(empIds, { includeDeleted: true });
+    const empMap = new Map(employees.map(emp => [Number(emp.id), emp]));
     const enrichedItems = items.map(item => ({
       ...item,
       employee: empMap.get(Number(item.employee_id)) || null
@@ -1305,7 +1283,16 @@ async function syncEmployeesToPeriod(period, { refreshExisting = false, settings
       toUpdate.push({
         updateOne: {
           filter: { _id: current._id },
-          update: { $set: { ...salarySnapshot, ...next, updated_at: now } }
+          update: {
+            $set: {
+              ...salarySnapshot,
+              ...next,
+              employee_name: employee.full_name || current.employee_name || null,
+              employee_code: employee.employee_code || current.employee_code || null,
+              employee_object_id: employee._id?.toString?.() || current.employee_object_id || null,
+              updated_at: now
+            }
+          }
         }
       });
       continue;
@@ -1314,6 +1301,9 @@ async function syncEmployeesToPeriod(period, { refreshExisting = false, settings
     const row = {
       payroll_period_id: Number(period.id),
       employee_id: employeeId,
+      employee_name: employee.full_name || null,
+      employee_code: employee.employee_code || null,
+      employee_object_id: employee._id?.toString?.() || null,
       standard_work_days: periodStandard,
       actual_work_days: 0,
       overtime_hours: 0,

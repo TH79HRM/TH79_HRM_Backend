@@ -63,3 +63,44 @@ export async function employeeById(id) {
   if (!row) return null;
   return (await enrichEmployees([row]))[0];
 }
+
+export async function employeesByIds(ids = [], { includeDeleted = false } = {}) {
+  const numIds = [...new Set(ids.map(Number).filter(Number.isFinite))];
+  if (!numIds.length) return [];
+
+  const variants = numIds.flatMap(idVariants);
+  const legacyCodes = [
+    ...new Set(
+      numIds
+        .map(id => legacyIdentityById('employees', id)?.employee_code)
+        .filter(Boolean)
+    )
+  ];
+
+  const matchOr = [{ id: { $in: variants } }];
+  if (legacyCodes.length) {
+    matchOr.push({ employee_code: { $in: legacyCodes } });
+  }
+  const query = includeDeleted
+    ? { $or: matchOr }
+    : { $and: [{ $or: matchOr }, { $or: [{ deleted_at: null }, { deleted_at: { $exists: false } }] }] };
+
+  const rows = await Employees.find(query).lean();
+  const enriched = await enrichEmployees(rows);
+  const foundIds = new Set(enriched.map(e => Number(e.id)).filter(Number.isFinite));
+
+  // Safety fallback if any migrated doc has neither `id` nor a cataloged `employee_code` match
+  if (numIds.some(id => !foundIds.has(id))) {
+    const allQuery = includeDeleted ? {} : { $or: [{ deleted_at: null }, { deleted_at: { $exists: false } }] };
+    const allRows = await Employees.find(allQuery).lean();
+    const allEnriched = await enrichEmployees(allRows);
+    const map = new Map();
+    for (const emp of [...enriched, ...allEnriched]) {
+      const k = Number(emp.id);
+      if (Number.isFinite(k) && !map.has(k)) map.set(k, emp);
+    }
+    return numIds.map(id => map.get(id)).filter(Boolean);
+  }
+
+  return enriched;
+}
