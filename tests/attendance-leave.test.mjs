@@ -88,6 +88,28 @@ test('Day shift extending past 22:00 splits daytime OT and night OT hours accura
   assert.equal(metrics.normalNightHours, 0);
 });
 
+test('Unworked time beyond grace reduces workUnit proportionally without punitive fine', () => {
+  // 2026-04-10 (Friday): 09:00-17:30 => 7h net work instead of 8h (50 min late after 10 min grace)
+  const lateDay = computePunchMetrics({
+    checkInDate: new Date('2026-04-10T09:00:00+07:00'),
+    checkOutDate: new Date('2026-04-10T17:30:00+07:00'),
+    shift: HC_SHIFT
+  });
+  assert.equal(lateDay.lateMinutes, 50);
+  assert.equal(lateDay.workedHours, 7);
+  assert.equal(lateDay.workUnit, 0.88);
+  assert.equal(lateDay.status, 'late');
+
+  // Within grace period (08:08-17:30): still earns full 1.0 unit
+  const withinGrace = computePunchMetrics({
+    checkInDate: new Date('2026-04-10T08:08:00+07:00'),
+    checkOutDate: new Date('2026-04-10T17:30:00+07:00'),
+    shift: HC_SHIFT
+  });
+  assert.equal(withinGrace.lateMinutes, 0);
+  assert.equal(withinGrace.workUnit, 1);
+});
+
 test('computeNightOtWeight applies Art. 98 BLLĐ 2019 rates (2.1x / 2.7x / 3.9x + 0.3x normal night)', () => {
   // Weekday night OT: 1.5 + 0.3 + 0.2*1.5 = 2.1
   const regular = computeNightOtWeight({

@@ -824,8 +824,8 @@ router.put('/periods/:periodId/items/:itemId', can('payroll.manage'), async (req
       const std = Number(item.standard_work_days || period.standard_work_days || computeCalendarStandardWorkDays(period.salary_month, period.salary_year));
       assertValid(Number(req.body.actual_work_days) <= std * 2, 'Ngày công không được vượt quá 2 lần công chuẩn.');
       assertValid(
-        Math.abs(Number(req.body.actual_work_days) * 4 - Math.round(Number(req.body.actual_work_days) * 4)) < 1e-6,
-        'Ngày công phải theo bước 0,25 ngày.'
+        Math.abs(Number(req.body.actual_work_days) * 100 - Math.round(Number(req.body.actual_work_days) * 100)) < 1e-6,
+        'Ngày công tối đa 2 chữ số thập phân.'
       );
     }
     if (Object.prototype.hasOwnProperty.call(req.body, 'overtime_hours')) {

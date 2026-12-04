@@ -255,10 +255,18 @@ export function computePunchMetrics({ checkInDate, checkOutDate = null, shift })
   }
   const normalNightHours = Math.max(0, Math.round((nightHours - nightOtHours) * 100) / 100);
 
+  const expectedUnit = isSaturdayHalfDay ? 0.5 : 1;
   let workUnit = 0;
-  if (workedHours >= shiftWorkHours * 0.75) workUnit = 1;
-  else if (workedHours >= shiftWorkHours * 0.35) workUnit = 0.5;
-  else if (workedHours > 0) workUnit = 0.25;
+  if (lateMinutes > 0 || earlyLeaveMinutes > 0) {
+    // Deduct strictly for actual unworked time beyond grace period (not a punitive fine)
+    workUnit = Math.min(expectedUnit, Math.max(0, Math.round((workedHours / shiftWorkHours) * 100) / 100));
+  } else if (workedHours >= shiftWorkHours * 0.75) {
+    workUnit = expectedUnit;
+  } else if (workedHours >= shiftWorkHours * 0.35) {
+    workUnit = 0.5;
+  } else if (workedHours > 0) {
+    workUnit = 0.25;
+  }
 
   let status = 'present';
   if (lateMinutes > 0 && earlyLeaveMinutes > 0) status = 'late_and_early';
