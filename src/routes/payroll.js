@@ -20,6 +20,7 @@ import { getByLegacyId, idVariants } from '../utils/legacyId.js';
 import { hydrateLegacyId } from '../utils/legacySeedIdentity.js';
 import { buildMonthlyTimesheet } from '../services/attendanceService.js';
 import { assertValid, isValidDate, isValidNumber } from '../utils/validation.js';
+import { canFeedbackPayslip, formatBankTransferCsv } from '../services/essHelpers.js';
 import {
   DEFAULT_LEGAL_SETTINGS_2026,
   REGION_MIN_WAGE_2026,
@@ -164,11 +165,23 @@ function buildItemSnapshot(item = {}) {
   return snap;
 }
 
+function payslipFeedbackFields(item = {}) {
+  return {
+    payslip_feedback_status: item.payslip_feedback_status || null,
+    payslip_feedback_note: item.payslip_feedback_note || '',
+    payslip_feedback_at: item.payslip_feedback_at || null,
+    payslip_feedback_resolved_by: item.payslip_feedback_resolved_by || null,
+    payslip_feedback_resolved_at: item.payslip_feedback_resolved_at || null,
+    payslip_feedback_resolution: item.payslip_feedback_resolution || ''
+  };
+}
+
 function formatItemForClient(item, employee = null, canViewSensitive = false) {
   const { previous_snapshot, ...cleanItem } = item;
   const safeEmployee = employee ? (canViewSensitive ? employee : omitSensitiveEmployeeFields(employee)) : null;
   return {
     ...cleanItem,
+    ...payslipFeedbackFields(cleanItem),
     manage_id: item._id?.toString?.(),
     has_previous_snapshot: Boolean(previous_snapshot && Object.keys(previous_snapshot).length > 0),
     position_name: employee?.position_name || null,
@@ -992,6 +1005,96 @@ async function getCompanyInfo() {
   };
 }
 
+router.get('/periods/:id/export-bank', can('payroll.view'), async (req, res, next) => {
+  try {
+    const period = await findPeriod(req.params.id);
+    if (!period) return res.status(404).json({ message: 'Không tìm thấy kỳ lương.' });
+
+    const items = await PayrollItems.find({ payroll_period_id: { $in: idVariants(period.id) } })
+      .sort({ id: 1 })
+      .lean();
+    const empIds = [...new Set(items.map(x => Number(x.employee_id)).filter(Number.isFinite))];
+    const rawEmployees = empIds.length
+      ? await Employees.find({ id: { $in: empIds.flatMap(idVariants) } }).lean()
+      : [];
+    const empMap = new Map(
+      rawEmployees.map(raw => {
+        const hydrated = hydrateLegacyId('employees', raw);
+        return [Number(hydrated.id), hydrated];
+      })
+    );
+    const enrichedItems = items.map(item => ({
+      ...item,
+      employee: empMap.get(Number(item.employee_id)) || null
+    }));
+
+    const periodCode = normalizePeriodCode(period) || String(period.id);
+    const safeCode = String(periodCode).replace(/[^A-Za-z0-9._-]/g, '_');
+    const csv = formatBankTransferCsv(enrichedItems, { ...period, salary_code: periodCode });
+
+    await audit(req, {
+      module: 'payroll',
+      action: 'export_bank',
+      recordType: 'payroll_period',
+      recordId: period.id,
+      description: `Xuất file chuyển khoản ngân hàng kỳ ${period.salary_name || periodCode}`
+    });
+
+    res.setHeader('Content-Disposition', `attachment; filename="TH79_ChuyenKhoan_${safeCode}.csv"`);
+    res.type('text/csv; charset=utf-8').send(csv);
+  } catch (error) { next(error); }
+});
+
+router.post('/periods/:id/items/:itemId/resolve-dispute', can('payroll.manage'), async (req, res, next) => {
+  try {
+    const period = await findPeriod(req.params.id);
+    if (!period) return res.status(404).json({ message: 'Không tìm thấy kỳ lương.' });
+    const item = await findItem(req.params.itemId, period.id);
+    if (!item) return res.status(404).json({ message: 'Không tìm thấy dòng lương.' });
+
+    const resolution = String(req.body?.note || '').trim().slice(0, 1000);
+    const now = new Date();
+    const actor = actorLabel(req);
+
+    await PayrollItems.updateOne(
+      { _id: item._id },
+      {
+        $set: {
+          payslip_feedback_status: 'resolved',
+          payslip_feedback_resolved_by: actor,
+          payslip_feedback_resolved_at: now,
+          payslip_feedback_resolution: resolution,
+          updated_at: now
+        }
+      }
+    );
+
+    await audit(req, {
+      module: 'payroll',
+      action: 'resolve_payslip_dispute',
+      recordType: 'payroll_item',
+      recordId: item.id,
+      employeeId: Number(item.employee_id) || null,
+      description: `Đã xử lý thắc mắc phiếu lương kỳ ${period.salary_name || period.salary_code || period.id}`,
+      newValues: {
+        payroll_period_id: Number(period.id),
+        payslip_feedback_status: 'resolved',
+        payslip_feedback_resolved_by: actor,
+        payslip_feedback_resolution: resolution
+      }
+    });
+
+    res.json({
+      ok: true,
+      payslip_feedback_status: 'resolved',
+      payslip_feedback_resolved_by: actor,
+      payslip_feedback_resolved_at: now,
+      payslip_feedback_resolution: resolution,
+      message: 'Đã đánh dấu xử lý thắc mắc phiếu lương.'
+    });
+  } catch (error) { next(error); }
+});
+
 router.get('/periods/:periodId/items/:itemId/payslip', can('payroll.view'), async (req, res, next) => {
   try {
     const period = await findPeriod(req.params.periodId);
@@ -1002,7 +1105,7 @@ router.get('/periods/:periodId/items/:itemId/payslip', can('payroll.view'), asyn
     const { previous_snapshot, ...cleanItem } = item;
     res.json({
       period: { ...period, salary_code: normalizePeriodCode(period), manage_id: period._id?.toString?.() },
-      item: { ...cleanItem, manage_id: item._id?.toString?.() },
+      item: { ...cleanItem, ...payslipFeedbackFields(cleanItem), manage_id: item._id?.toString?.() },
       employee,
       company
     });
@@ -1034,6 +1137,7 @@ router.get('/my', async (req, res, next) => {
       const { previous_snapshot, ...cleanItem } = item;
       visibleItems.push({
         ...cleanItem,
+        ...payslipFeedbackFields(cleanItem),
         salary_name: period.salary_name || null,
         salary_month: period.salary_month || null,
         salary_year: period.salary_year || null,
@@ -1042,6 +1146,96 @@ router.get('/my', async (req, res, next) => {
       });
     }
     res.json({ company, items: visibleItems });
+  } catch (error) { next(error); }
+});
+
+router.post('/my/:itemId/confirm', async (req, res, next) => {
+  try {
+    const item = await findItemById(req.params.itemId);
+    const period = item ? await findPeriod(item.payroll_period_id) : null;
+    const check = canFeedbackPayslip(req.auth, item, period);
+    if (!check.allowed) {
+      return res.status(check.status).json({ message: check.message });
+    }
+
+    const now = new Date();
+    await PayrollItems.updateOne(
+      { _id: item._id },
+      {
+        $set: {
+          payslip_feedback_status: 'confirmed',
+          payslip_feedback_note: '',
+          payslip_feedback_at: now,
+          updated_at: now
+        }
+      }
+    );
+
+    await audit(req, {
+      module: 'payroll',
+      action: 'confirm_payslip',
+      recordType: 'payroll_item',
+      recordId: item.id,
+      employeeId: Number(item.employee_id) || null,
+      description: `Nhân viên xác nhận phiếu lương kỳ ${period.salary_name || period.salary_code || period.id}`,
+      newValues: { payroll_period_id: Number(period.id), payslip_feedback_status: 'confirmed' }
+    });
+
+    res.json({
+      ok: true,
+      payslip_feedback_status: 'confirmed',
+      payslip_feedback_note: '',
+      payslip_feedback_at: now,
+      message: 'Đã xác nhận phiếu lương.'
+    });
+  } catch (error) { next(error); }
+});
+
+router.post('/my/:itemId/dispute', async (req, res, next) => {
+  try {
+    const note = String(req.body?.note || '').trim();
+    assertValid(note.length >= 5 && note.length <= 1000, 'Vui lòng nhập nội dung thắc mắc tối thiểu 5 ký tự (tối đa 1.000 ký tự).');
+
+    const item = await findItemById(req.params.itemId);
+    const period = item ? await findPeriod(item.payroll_period_id) : null;
+    const check = canFeedbackPayslip(req.auth, item, period);
+    if (!check.allowed) {
+      return res.status(check.status).json({ message: check.message });
+    }
+
+    const now = new Date();
+    await PayrollItems.updateOne(
+      { _id: item._id },
+      {
+        $set: {
+          payslip_feedback_status: 'disputed',
+          payslip_feedback_note: note,
+          payslip_feedback_at: now,
+          payslip_feedback_resolved_by: null,
+          payslip_feedback_resolved_at: null,
+          payslip_feedback_resolution: '',
+          updated_at: now
+        }
+      }
+    );
+
+    await audit(req, {
+      module: 'payroll',
+      action: 'dispute_payslip',
+      recordType: 'payroll_item',
+      recordId: item.id,
+      employeeId: Number(item.employee_id) || null,
+      description: `Nhân viên gửi thắc mắc phiếu lương kỳ ${period.salary_name || period.salary_code || period.id}`,
+      newValues: { payroll_period_id: Number(period.id), payslip_feedback_status: 'disputed', note }
+    });
+
+    res.json({
+      ok: true,
+      payslip_feedback_status: 'disputed',
+      payslip_feedback_note: note,
+      payslip_feedback_at: now,
+      message: 'Đã gửi thắc mắc phiếu lương đến phòng nhân sự / kế toán.'
+    });
   } catch (error) { next(error); }
 });
 
@@ -1294,6 +1488,16 @@ async function findItem(value, periodId) {
     if (byMongo) return byMongo;
   }
   return PayrollItems.findOne({ id: { $in: idVariants(value) }, ...periodFilter }).lean();
+}
+
+async function findItemById(value) {
+  if (mongoose.isValidObjectId(String(value))) {
+    const byMongo = await PayrollItems.findById(value).lean();
+    if (byMongo) return byMongo;
+  }
+  const variants = idVariants(value);
+  if (!variants.length) return null;
+  return PayrollItems.findOne({ id: { $in: variants } }).lean();
 }
 
 export default router;

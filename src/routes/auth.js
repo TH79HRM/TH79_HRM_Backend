@@ -263,4 +263,42 @@ router.post('/change-password', sensitiveAuthRateLimiter, requireAuth, async (re
 });
 
 
+router.post('/logout-others', sensitiveAuthRateLimiter, requireAuth, async (req, res, next) => {
+  try {
+    const user = req.auth.user;
+    const uid = authSubject(user);
+    if (!uid) {
+      return res.status(400).json({ message: 'Không thể xác định phiên đăng nhập hiện tại.' });
+    }
+
+    const filter = user._id
+      ? { _id: user._id }
+      : { id: { $in: idVariants(user.id) } };
+    const now = new Date();
+    const updatedDoc = await Users.findOneAndUpdate(
+      filter,
+      { $inc: { auth_version: 1 }, $set: { updated_at: now } },
+      { new: true }
+    ).lean();
+
+    const nextVersion = Number(updatedDoc?.auth_version ?? (Number(user.auth_version || 0) + 1));
+    issueAuthCookies(res, uid, nextVersion);
+    req.auth = { ...req.auth, user: { ...user, auth_version: nextVersion, updated_at: now } };
+
+    await audit(req, {
+      module: 'auth',
+      action: 'logout_others',
+      recordType: 'user',
+      recordId: user.id ?? null,
+      description: 'Đăng xuất tất cả thiết bị khác'
+    });
+
+    return res.json({
+      ok: true,
+      message: 'Đã đăng xuất tất cả thiết bị khác. Phiên hiện tại vẫn đang hoạt động.'
+    });
+  } catch (error) { next(error); }
+});
+
+
 export default router;

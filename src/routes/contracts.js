@@ -1,13 +1,16 @@
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import multer from 'multer';
 import fs from 'fs';
 import path from 'path';
 import { EmployeeContracts, EmployeeContractFiles, ContractTypes, Employees } from '../models/raw.js';
 import { can } from '../middleware/auth.js';
 import { nextId } from '../utils/id.js';
+import { idVariants } from '../utils/legacyId.js';
 import { audit } from '../services/auditService.js';
 import { env } from '../config/env.js';
 import { enrichEmployees } from '../services/employeeService.js';
+import { canAccessContractFile } from '../services/essHelpers.js';
 import { assertValid, isValidDate, isValidNumber } from '../utils/validation.js';
 import {
   cloudinaryAssetFields,
@@ -123,10 +126,27 @@ router.post('/:id/files', can('contract.upload'), upload.single('file'), async (
   } catch (error) { next(error); }
 });
 
-router.get('/files/:id', can('contract.view'), async (req, res, next) => {
+router.get('/files/:id', async (req, res, next) => {
   try {
-    const file = await EmployeeContractFiles.findOne({ id: Number(req.params.id) }).lean();
-    if (!file) return res.status(404).end();
+    let file = null;
+    if (mongoose.isValidObjectId(String(req.params.id))) {
+      file = await EmployeeContractFiles.findById(req.params.id).lean();
+    }
+    if (!file) {
+      const variants = idVariants(req.params.id);
+      if (variants.length) {
+        file = await EmployeeContractFiles.findOne({ id: { $in: variants } }).lean();
+      }
+    }
+    if (!file) return res.status(404).json({ message: 'Không tìm thấy tệp hợp đồng.' });
+
+    const contract = file.employee_contract_id !== undefined && file.employee_contract_id !== null
+      ? await EmployeeContracts.findOne({ id: { $in: idVariants(file.employee_contract_id) } }).lean()
+      : null;
+
+    if (!canAccessContractFile(req.auth, contract)) {
+      return res.status(403).json({ message: 'Bạn chỉ được xem tệp hợp đồng của chính mình.' });
+    }
 
     if (file.storage_provider === 'cloudinary' && file.cloudinary_public_id) {
       const url = privateAssetUrl({
@@ -142,6 +162,9 @@ router.get('/files/:id', can('contract.view'), async (req, res, next) => {
       const p = path.join(legacyDir, path.basename(file.file_path));
       if (fs.existsSync(p)) {
         res.type(file.mime_type || 'application/octet-stream');
+        if (String(req.query.download || '') === '1') {
+          res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(file.original_name || path.basename(p))}"`);
+        }
         return res.sendFile(p);
       }
     }

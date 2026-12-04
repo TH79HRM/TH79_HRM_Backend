@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import multer from 'multer';
 import * as XLSX from 'xlsx';
 import {
@@ -18,6 +19,7 @@ import { employeeById, enrichEmployees } from '../services/employeeService.js';
 import { idVariants } from '../utils/legacyId.js';
 import { assertValid, isValidDate, isValidNumber, isValidTime } from '../utils/validation.js';
 import { hydrateLegacyIds } from '../utils/legacySeedIdentity.js';
+import { canReviewAdjustment } from '../services/essHelpers.js';
 import {
   buildBadgeCode,
   buildMonthlyTimesheet,
@@ -928,6 +930,117 @@ router.post('/adjustments', async (req, res, next) => {
     await AttendanceAdjustments.create(row);
     await audit(req, { module: 'attendance', action: 'adjustment_request', recordType: 'attendance_adjustment', recordId: id, employeeId: empId, description: `Gửi giải trình công ngày ${work_date}` });
     res.status(201).json(row);
+  } catch (error) { next(error); }
+});
+
+router.post('/adjustments/bulk-review', can('attendance.manage'), async (req, res, next) => {
+  try {
+    const rawIds = req.body?.ids;
+    assertValid(Array.isArray(rawIds) && rawIds.length > 0 && rawIds.length <= 200, 'Vui lòng chọn từ 1 đến 200 đơn giải trình.');
+    const status = String(req.body?.status || '').trim();
+    assertValid(['approved', 'rejected'].includes(status), 'Trạng thái duyệt không hợp lệ.');
+    const reviewNote = String(req.body?.review_note || '').trim().slice(0, 1000) || null;
+
+    const uniqueIds = [...new Set(rawIds.map(x => String(x ?? '').trim()).filter(Boolean))];
+    let updated = 0;
+    let skipped = 0;
+    const errors = [];
+    const updatedIds = [];
+    const monthLockCache = new Map();
+
+    for (const rawId of uniqueIds) {
+      let item = null;
+      if (mongoose.isValidObjectId(rawId)) {
+        item = await AttendanceAdjustments.findById(rawId).lean();
+      }
+      if (!item) {
+        const variants = idVariants(rawId);
+        if (variants.length) {
+          item = await AttendanceAdjustments.findOne({ id: { $in: variants } }).lean();
+        }
+      }
+
+      const check = canReviewAdjustment(req.auth, item, { requireManage: true });
+      if (!check.allowed) {
+        skipped++;
+        errors.push({ id: item?.id ?? rawId, message: check.message });
+        continue;
+      }
+
+      if (status === 'approved') {
+        const ym = String(item.work_date || '').slice(0, 7);
+        if (!monthLockCache.has(ym)) {
+          monthLockCache.set(ym, await getAttendanceLockMessage(item.work_date));
+        }
+        const lockMsg = monthLockCache.get(ym);
+        if (lockMsg) {
+          skipped++;
+          errors.push({ id: item.id, message: lockMsg });
+          continue;
+        }
+      }
+
+      const now = new Date();
+      await AttendanceAdjustments.updateOne({ _id: item._id }, {
+        $set: {
+          status,
+          reviewed_by: req.auth?.user?.id || null,
+          reviewed_at: now,
+          review_note: reviewNote,
+          updated_at: now
+        }
+      });
+
+      if (status === 'approved') {
+        const empId = Number(item.employee_id);
+        const checkIn = String(item.requested_check_in || '08:00').slice(0, 5);
+        const checkOut = String(item.requested_check_out || '17:30').slice(0, 5);
+        const existing = await AttendanceRecords.findOne({ employee_id: { $in: idVariants(empId) }, work_date: item.work_date }).lean();
+        const shift = await resolveShift(existing?.shift_id || 1);
+        const checkInDate = new Date(`${item.work_date}T${checkIn}:00+07:00`);
+        const checkOutDate = new Date(`${item.work_date}T${checkOut}:00+07:00`);
+        const metrics = computePunchMetrics({ checkInDate, checkOutDate, shift });
+        const patch = {
+          employee_id: empId,
+          shift_id: Number(shift.id || 1),
+          shift_name: shift.shift_name || 'Ca hành chính',
+          work_date: item.work_date,
+          check_in_time: checkInDate,
+          check_in_label: checkIn,
+          check_in_method: 'adjustment',
+          check_in_confidence: 100,
+          check_out_time: checkOutDate,
+          check_out_label: checkOut,
+          check_out_method: 'adjustment',
+          check_out_confidence: 100,
+          late_minutes: 0,
+          early_leave_minutes: 0,
+          worked_hours: metrics.workedHours,
+          overtime_hours: metrics.overtimeHours,
+          night_hours: metrics.nightHours,
+          night_ot_hours: metrics.nightOtHours,
+          work_unit: metrics.workUnit,
+          status: 'present',
+          note: `Đã duyệt giải trình: ${item.reason}`,
+          updated_at: now
+        };
+        if (existing) await AttendanceRecords.updateOne({ _id: existing._id }, { $set: patch });
+        else await AttendanceRecords.create({ id: await nextId('attendance_records'), company_id: 1, ...patch, created_at: now });
+      }
+
+      updated++;
+      updatedIds.push(item.id);
+    }
+
+    await audit(req, {
+      module: 'attendance',
+      action: 'bulk_review_adjustments',
+      recordType: 'attendance_adjustment',
+      description: `${status === 'approved' ? 'Duyệt' : 'Từ chối'} hàng loạt giải trình công: ${updated} thành công, ${skipped} bỏ qua`,
+      newValues: { status, updated, skipped, ids: updatedIds }
+    });
+
+    res.json({ ok: true, updated, skipped, errors });
   } catch (error) { next(error); }
 });
 
