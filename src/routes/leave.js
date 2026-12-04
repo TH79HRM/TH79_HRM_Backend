@@ -7,7 +7,7 @@ import { audit } from '../services/auditService.js';
 import { employeeById, enrichEmployees } from '../services/employeeService.js';
 import { idVariants } from '../utils/legacyId.js';
 import { hydrateLegacyIds } from '../utils/legacySeedIdentity.js';
-import { countWorkingLeaveDays, ensureAttendanceDefaults, ensureYearHolidays, getEmployeeLeaveBalance, syncApprovedPaidLeaveToAttendance, vnNowParts } from '../services/attendanceService.js';
+import { computeLeavePricing, countWorkingLeaveDays, ensureAttendanceDefaults, ensureYearHolidays, getEmployeeLeaveBalance, syncApprovedPaidLeaveToAttendance, vnNowParts } from '../services/attendanceService.js';
 import { assertValid, isValidDate, isValidNumber } from '../utils/validation.js';
 
 const router = Router();
@@ -65,8 +65,8 @@ router.get('/requests', async (req, res, next) => {
           employee_name: emp?.full_name || '',
           employee_code: emp?.employee_code || '',
           branch_name: emp?.branch_name || '',
-          leave_name: r.request_kind === 'overtime' ? 'Đăng ký tăng ca (OT)' : (lt?.leave_name || r.leave_name || 'Nghỉ phép'),
-          is_paid: r.request_kind === 'overtime' ? 1 : (lt?.is_paid ?? r.is_paid ?? 0)
+          leave_name: r.request_kind === 'overtime' ? 'Đăng ký tăng ca (OT)' : (r.leave_name || lt?.leave_name || 'Nghỉ phép'),
+          is_paid: r.request_kind === 'overtime' ? 1 : (r.is_paid ?? lt?.is_paid ?? 0)
         };
       })
     });
@@ -74,19 +74,15 @@ router.get('/requests', async (req, res, next) => {
 });
 
 async function resolveLeavePricing({ kind, leaveType, employee, totalDays, startDate }) {
-  if (kind === 'overtime') return { isPaid: 1, leaveName: 'Tăng ca (OT)' };
-  if (leaveType?.leave_code === 'MATERNITY') return { isPaid: 0, leaveName: leaveType.leave_name };
-  if (employee.employment_status === 'probation') {
-    return { isPaid: 0, leaveName: `${leaveType.leave_name} (Thử việc)` };
-  }
-  if (Number(leaveType?.is_paid ?? 0) === 1) {
-    const bal = await getEmployeeLeaveBalance(Number(employee.id), Number(startDate.slice(0, 4)));
-    if (bal.remaining_annual >= totalDays) {
-      return { isPaid: 1, leaveName: leaveType.leave_name };
-    }
-    return { isPaid: 0, leaveName: 'Nghỉ không phép (không lương)' };
-  }
-  return { isPaid: 0, leaveName: leaveType?.leave_name || 'Nghỉ không phép (không lương)' };
+  const code = String(leaveType?.leave_code || '').toUpperCase();
+  const needsBalance = kind !== 'overtime'
+    && code === 'ANNUAL'
+    && Number(leaveType?.is_paid ?? 0) === 1
+    && employee?.employment_status !== 'probation';
+  const remainingAnnual = needsBalance
+    ? (await getEmployeeLeaveBalance(Number(employee.id), Number(String(startDate || '').slice(0, 4)))).remaining_annual
+    : 0;
+  return computeLeavePricing({ kind, leaveType, employee, totalDays, remainingAnnual });
 }
 
 async function validateLeaveOrOtRules({ kind, employeeId, startDate, endDate, hours, excludeId = null }) {
@@ -161,7 +157,7 @@ router.post('/requests', async (req, res, next) => {
     const totalDays = kind === 'overtime' ? 0 : await countWorkingLeaveDays(start_date, end_date);
     if (kind === 'leave') assertValid(totalDays > 0, 'Khoảng ngày đã chọn chỉ rơi vào Chủ nhật hoặc ngày lễ, không cần tạo đơn nghỉ phép.');
 
-    const { isPaid: computedIsPaid, leaveName: computedLeaveName } = await resolveLeavePricing({
+    const pricing = await resolveLeavePricing({
       kind, leaveType, employee, totalDays, startDate: start_date
     });
 
@@ -174,8 +170,11 @@ router.post('/requests', async (req, res, next) => {
       request_kind: kind,
       leave_type_id: kind === 'overtime' ? null : Number(leaveType?.id || 1),
       leave_code: kind === 'overtime' ? 'OVERTIME' : (leaveType?.leave_code || 'ANNUAL'),
-      leave_name: computedLeaveName,
-      is_paid: computedIsPaid,
+      leave_name: pricing.leaveName,
+      is_paid: pricing.isPaid,
+      paid_days: kind === 'overtime' ? 0 : pricing.paid_days,
+      unpaid_days: kind === 'overtime' ? 0 : pricing.unpaid_days,
+      pricing_note: pricing.pricing_note || null,
       start_date,
       end_date,
       total_days: kind === 'overtime' ? 0 : totalDays,
@@ -209,7 +208,8 @@ router.post('/requests/:id/review', anyPermission('attendance.manage', 'employee
     const id = Number(req.params.id);
     const existing = await LeaveRequests.findOne({ id: { $in: idVariants(id) }, status: 'pending' }).lean();
     if (!existing) return res.status(404).json({ message: 'Đơn không tồn tại hoặc đã được xử lý.' });
-    if (Number(req.auth?.user?.employee_id) === Number(existing.employee_id) && !req.auth?.isSuperAdmin) {
+    const isSuperAdmin = Boolean(req.auth?.isSuperAdmin || Number(req.auth?.user?.is_super_admin) === 1);
+    if (req.auth?.user?.employee_id && Number(req.auth.user.employee_id) === Number(existing.employee_id) && !isSuperAdmin) {
       return res.status(403).json({ message: 'Không thể tự duyệt đơn của chính mình.' });
     }
 
@@ -231,15 +231,18 @@ router.post('/requests/:id/review', anyPermission('attendance.manage', 'employee
       const types = hydrateLegacyIds('leave_types', rawTypes);
       const leaveType = types.find(t => Number(t.id) === Number(existing.leave_type_id));
       if (employee) {
-        const { isPaid, leaveName } = await resolveLeavePricing({
+        const pricing = await resolveLeavePricing({
           kind: existing.request_kind || 'leave',
           leaveType,
           employee,
           totalDays: Number(existing.total_days || 1),
           startDate: String(existing.start_date || '')
         });
-        reviewPatch.is_paid = isPaid;
-        reviewPatch.leave_name = leaveName;
+        reviewPatch.is_paid = pricing.isPaid;
+        reviewPatch.leave_name = pricing.leaveName;
+        reviewPatch.paid_days = pricing.paid_days;
+        reviewPatch.unpaid_days = pricing.unpaid_days;
+        reviewPatch.pricing_note = pricing.pricing_note || null;
         approvedRow = { ...existing, ...reviewPatch };
       }
     }
@@ -304,7 +307,7 @@ router.put('/requests/:id', async (req, res, next) => {
     const totalDays = kind === 'overtime' ? 0 : await countWorkingLeaveDays(start_date, end_date);
     if (kind === 'leave') assertValid(totalDays > 0, 'Khoảng ngày đã chọn chỉ rơi vào Chủ nhật hoặc ngày lễ.');
 
-    const { isPaid, leaveName } = await resolveLeavePricing({
+    const pricing = await resolveLeavePricing({
       kind, leaveType, employee, totalDays, startDate: start_date
     });
 
@@ -312,8 +315,11 @@ router.put('/requests/:id', async (req, res, next) => {
       request_kind: kind,
       leave_type_id: kind === 'overtime' ? null : Number(leaveType?.id || 1),
       leave_code: kind === 'overtime' ? 'OVERTIME' : (leaveType?.leave_code || 'ANNUAL'),
-      leave_name: leaveName,
-      is_paid: isPaid,
+      leave_name: pricing.leaveName,
+      is_paid: pricing.isPaid,
+      paid_days: kind === 'overtime' ? 0 : pricing.paid_days,
+      unpaid_days: kind === 'overtime' ? 0 : pricing.unpaid_days,
+      pricing_note: pricing.pricing_note || null,
       start_date,
       end_date,
       total_days: totalDays,

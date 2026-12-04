@@ -22,6 +22,10 @@ router.post('/requests/:id/review',can('employee.update'),async(req,res)=>{
   assertValid(['approved','rejected'].includes(req.body.status),'Trạng thái duyệt không hợp lệ.');
   const id=Number(req.params.id),r=await EmployeeChangeRequests.findOne({id,status:'pending'}).lean();
   if(!r)return res.status(404).json({message:'Yêu cầu không còn chờ duyệt.'});
+  const isSuperAdmin=Boolean(req.auth?.isSuperAdmin||Number(req.auth?.user?.is_super_admin)===1);
+  if(req.auth?.user?.employee_id&&Number(req.auth.user.employee_id)===Number(r.employee_id)&&!isSuperAdmin){
+    return res.status(403).json({message:'Không thể tự duyệt yêu cầu cập nhật hồ sơ của chính mình.'});
+  }
   const status=req.body.status;
   if(status==='approved')await Employees.updateOne({id:Number(r.employee_id)},{$set:{[r.field_code]:r.new_value,updated_at:new Date()}});
   await EmployeeChangeRequests.updateOne({id},{$set:{status,reviewed_by:req.auth.user.id,reviewed_at:new Date(),review_note:String(req.body.review_note||'').trim().slice(0,1000)||null,updated_at:new Date()}});

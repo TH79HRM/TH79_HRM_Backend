@@ -29,6 +29,7 @@ import {
   getActiveEmployeesEnriched,
   getBiometricMap,
   getEmployeeLeaveBalance,
+  isAttendanceMonthLocked,
   recordAttendancePunch,
   resolveShift,
   timeToMinutes,
@@ -37,6 +38,17 @@ import {
 } from '../services/attendanceService.js';
 
 const router = Router();
+
+async function getAttendanceLockMessage(workDateStr) {
+  const [yStr, mStr] = String(workDateStr || '').slice(0, 10).split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  if (!Number.isSafeInteger(m) || !Number.isSafeInteger(y)) return null;
+  if (await isAttendanceMonthLocked(m, y)) {
+    return `Bảng công tháng ${String(m).padStart(2, '0')}/${y} đã chốt, vui lòng mở khóa kỳ lương trước khi chỉnh sửa công.`;
+  }
+  return null;
+}
 const attendanceImportUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 }
@@ -578,9 +590,13 @@ router.post('/import/confirm', can('attendance.manage'), async (req, res, next) 
 
     const shift = await resolveShift();
     if (!shift) return res.status(400).json({ message: 'Chưa cấu hình ca làm việc để ghi nhận dữ liệu.' });
-    const shiftStart = timeToMinutes(shift.start_time);
-    let shiftEnd = timeToMinutes(shift.end_time);
-    if (shiftEnd <= shiftStart) shiftEnd += 24 * 60;
+
+    const uniqueMonths = [...new Set(validated.map(row => String(row.work_date || '').slice(0, 7)).filter(Boolean))];
+    for (const ym of uniqueMonths) {
+      const lockMsg = await getAttendanceLockMessage(`${ym}-01`);
+      if (lockMsg) return res.status(409).json({ message: lockMsg });
+    }
+
     let created = 0;
     let updated = 0;
     const errors = [];
@@ -589,29 +605,11 @@ router.post('/import/confirm', can('attendance.manage'), async (req, res, next) 
       try {
         const inMinutes = timeToMinutes(row.check_in_time);
         const outMinutes = row.check_out_time ? timeToMinutes(row.check_out_time) : null;
-        const outElapsed = outMinutes === null ? null : (outMinutes < inMinutes ? outMinutes + 24 * 60 : outMinutes);
-        const breakStart = shift.break_start ? timeToMinutes(shift.break_start) : null;
-        let breakEnd = shift.break_end ? timeToMinutes(shift.break_end) : null;
-        if (breakStart !== null && breakEnd !== null && breakEnd <= breakStart) breakEnd += 24 * 60;
-        const breakMinutes = outElapsed !== null && breakStart !== null && breakEnd !== null
-          ? Math.max(0, Math.min(outElapsed, breakEnd) - Math.max(inMinutes, breakStart))
-          : 0;
-        const grossMinutes = outElapsed === null ? 0 : Math.max(0, outElapsed - inMinutes);
-        const workedMinutes = Math.max(0, grossMinutes - breakMinutes);
-        const worked_hours = Math.round((workedMinutes / 60) * 100) / 100;
-        const grace = Math.min(10, Math.max(0, Number(shift.grace_minutes ?? 10)));
-        const late_minutes = Math.max(0, inMinutes - shiftStart - grace);
-        const early_leave_minutes = outElapsed === null ? 0 : Math.max(0, shiftEnd - outElapsed);
-        const overtime_hours = outElapsed === null
-          ? 0
-          : Math.round((Math.max(0, outElapsed - shiftEnd) / 60) * 100) / 100;
-        const status = late_minutes && early_leave_minutes ? 'late_and_early'
-          : late_minutes ? 'late'
-            : early_leave_minutes ? 'early_leave' : 'present';
         const checkInDate = new Date(`${row.work_date}T${row.check_in_time}:00+07:00`);
         const checkOutDate = row.check_out_time
           ? new Date(new Date(`${row.work_date}T${row.check_out_time}:00+07:00`).getTime() + (outMinutes < inMinutes ? 24 * 60 * 60 * 1000 : 0))
           : null;
+        const metrics = computePunchMetrics({ checkInDate, checkOutDate, shift });
         const existing = await AttendanceRecords.findOne({
           employee_id: { $in: idVariants(row.employee_id) },
           work_date: row.work_date
@@ -629,12 +627,14 @@ router.post('/import/confirm', can('attendance.manage'), async (req, res, next) 
           check_out_label: row.check_out_time,
           check_out_method: row.check_out_time ? 'device' : null,
           check_out_confidence: null,
-          late_minutes,
-          early_leave_minutes,
-          worked_hours,
-          overtime_hours,
-          work_unit: row.check_out_time ? (worked_hours >= 6 ? 1 : worked_hours >= 3 ? 0.5 : 0.25) : 0.5,
-          status,
+          late_minutes: metrics.lateMinutes,
+          early_leave_minutes: metrics.earlyLeaveMinutes,
+          worked_hours: metrics.workedHours,
+          overtime_hours: metrics.overtimeHours,
+          night_hours: metrics.nightHours,
+          night_ot_hours: metrics.nightOtHours,
+          work_unit: metrics.workUnit,
+          status: metrics.status,
           location: 'Nhập file máy chấm công',
           note: 'Đã nhập từ file thiết bị chấm công',
           updated_at: new Date()
@@ -709,6 +709,8 @@ router.post('/records', can('attendance.manage'), async (req, res, next) => {
     const check_in_label = String(req.body.check_in_label || '');
     const check_out_label = req.body.check_out_label ? String(req.body.check_out_label) : null;
     assertValid(isValidDate(work_date), 'Ngày chấm công không hợp lệ.');
+    const lockMsg = await getAttendanceLockMessage(work_date);
+    if (lockMsg) return res.status(409).json({ message: lockMsg });
     assertValid(isValidTime(check_in_label), 'Giờ vào không hợp lệ.');
     if (check_out_label) {
       assertValid(isValidTime(check_out_label), 'Giờ ra không hợp lệ.');
@@ -747,6 +749,7 @@ router.post('/records', can('attendance.manage'), async (req, res, next) => {
       worked_hours: metrics.workedHours,
       overtime_hours: metrics.overtimeHours,
       night_hours: metrics.nightHours,
+      night_ot_hours: metrics.nightOtHours,
       work_unit: metrics.workUnit,
       status,
       location: req.body.location || 'Chấm công thủ công HR',
@@ -842,7 +845,7 @@ router.get('/my', async (req, res, next) => {
       AttendanceAdjustments.find({ employee_id: { $in: idVariants(empId) } }).sort({ id: -1 }).lean(),
       getEmployeeLeaveBalance(empId, year),
       WorkShifts.find({ status: 'active' }).sort({ id: 1 }).lean(),
-      buildMonthlyTimesheet({ month, year, employee_id: empId })
+      buildMonthlyTimesheet({ month, year, employeeId: empId })
     ]);
 
     res.json({
@@ -935,7 +938,17 @@ router.post('/adjustments/:id/review', anyPermission('attendance.manage', 'emplo
     const item = await AttendanceAdjustments.findOne({ id: { $in: idVariants(id) }, status: 'pending' }).lean();
     if (!item) return res.status(404).json({ message: 'Đơn giải trình không còn chờ duyệt.' });
 
+    const isSuperAdmin = Boolean(req.auth?.isSuperAdmin || Number(req.auth?.user?.is_super_admin) === 1);
+    if (req.auth?.user?.employee_id && Number(req.auth.user.employee_id) === Number(item.employee_id) && !isSuperAdmin) {
+      return res.status(403).json({ message: 'Không thể tự duyệt đơn giải trình công của chính mình.' });
+    }
+
     const status = req.body.status === 'approved' ? 'approved' : 'rejected';
+    if (status === 'approved') {
+      const lockMsg = await getAttendanceLockMessage(item.work_date);
+      if (lockMsg) return res.status(409).json({ message: lockMsg });
+    }
+
     await AttendanceAdjustments.updateOne({ _id: item._id }, {
       $set: {
         status,
@@ -973,6 +986,7 @@ router.post('/adjustments/:id/review', anyPermission('attendance.manage', 'emplo
         worked_hours: metrics.workedHours,
         overtime_hours: metrics.overtimeHours,
         night_hours: metrics.nightHours,
+        night_ot_hours: metrics.nightOtHours,
         work_unit: metrics.workUnit,
         status: 'present',
         note: `Đã duyệt giải trình: ${item.reason}`,

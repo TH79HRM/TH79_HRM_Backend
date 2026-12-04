@@ -5,6 +5,7 @@ import {
   Employees,
   LeaveRequests,
   LeaveTypes,
+  PayrollPeriods,
   PublicHolidays,
   WorkShifts
 } from '../models/raw.js';
@@ -13,132 +14,48 @@ import { nextId } from '../utils/id.js';
 import { idVariants } from '../utils/legacyId.js';
 import { hydrateLegacyIds } from '../utils/legacySeedIdentity.js';
 import { assertValid, isValidNumber } from '../utils/validation.js';
+import {
+  DEFAULT_LEAVE_TYPES,
+  DEFAULT_SHIFTS,
+  LOCKED_PAYROLL_STATUSES,
+  LUNAR_HOLIDAYS_BY_YEAR,
+  STATUTORY_PAID_LEAVE_CODES,
+  buildDefaultHolidaysForYear,
+  computeLeavePricing,
+  computeNightHours,
+  computeNightOtWeight,
+  computePunchMetrics,
+  timeToMinutes,
+  vnNowParts
+} from './attendanceMath.js';
 
-const TZ_OFFSET_MS = 7 * 60 * 60 * 1000;
-
-export function vnNowParts(dateInput = new Date()) {
-  const d = new Date(dateInput);
-  const shifted = new Date(d.getTime() + TZ_OFFSET_MS);
-  const year = shifted.getUTCFullYear();
-  const month = shifted.getUTCMonth() + 1;
-  const day = shifted.getUTCDate();
-  const hours = shifted.getUTCHours();
-  const minutes = shifted.getUTCMinutes();
-  const seconds = shifted.getUTCSeconds();
-  const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-  const timeStr = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
-  return { year, month, day, hours, minutes, seconds, dateStr, timeStr, minutesOfDay: hours * 60 + minutes };
-}
-
-export function timeToMinutes(hhmm = '08:00') {
-  const [h, m] = String(hhmm || '08:00').split(':').map(Number);
-  return (Number.isFinite(h) ? h : 8) * 60 + (Number.isFinite(m) ? m : 0);
-}
-
-const DEFAULT_SHIFTS = [
-  {
-    shift_code: 'HC',
-    shift_name: 'Ca hành chính',
-    start_time: '08:00',
-    end_time: '17:30',
-    break_start: '12:00',
-    break_end: '13:30',
-    work_hours: 8,
-    grace_minutes: 10,
-    overtime_multiplier: 1.5,
-    is_default: 1,
-    status: 'active'
-  },
-  {
-    shift_code: 'SANG',
-    shift_name: 'Ca sáng',
-    start_time: '07:30',
-    end_time: '11:30',
-    break_start: null,
-    break_end: null,
-    work_hours: 4,
-    grace_minutes: 10,
-    overtime_multiplier: 1.5,
-    is_default: 0,
-    status: 'active'
-  },
-  {
-    shift_code: 'CHIEU',
-    shift_name: 'Ca chiều',
-    start_time: '13:30',
-    end_time: '17:30',
-    break_start: null,
-    break_end: null,
-    work_hours: 4,
-    grace_minutes: 10,
-    overtime_multiplier: 1.5,
-    is_default: 0,
-    status: 'active'
-  }
-];
-
-const DEFAULT_LEAVE_TYPES = [
-  { leave_code: 'ANNUAL', leave_name: 'Nghỉ phép năm', is_paid: 1, annual_quota: 12, status: 'active' },
-  { leave_code: 'SICK', leave_name: 'Nghỉ ốm', is_paid: 1, annual_quota: null, status: 'active' },
-  { leave_code: 'UNPAID', leave_name: 'Nghỉ không lương', is_paid: 0, annual_quota: null, status: 'active' },
-  { leave_code: 'MARRIAGE', leave_name: 'Nghỉ kết hôn', is_paid: 1, annual_quota: 3, status: 'active' },
-  { leave_code: 'CHILD_MARRIAGE', leave_name: 'Nghỉ con kết hôn', is_paid: 1, annual_quota: 1, status: 'active' },
-  { leave_code: 'BEREAVEMENT', leave_name: 'Nghỉ tang', is_paid: 1, annual_quota: 3, status: 'active' },
-  { leave_code: 'MATERNITY', leave_name: 'Nghỉ thai sản', is_paid: 0, annual_quota: null, status: 'active' }
-];
-
-const LUNAR_HOLIDAYS_BY_YEAR = {
-  2026: [
-    { holiday_date: '2026-04-26', holiday_name: 'Giỗ Tổ Hùng Vương (10/3 Âm lịch)', is_paid: 1 },
-    { holiday_date: '2026-04-27', holiday_name: 'Nghỉ bù Giỗ Tổ Hùng Vương', is_paid: 1 }
-  ],
-  2027: [
-    { holiday_date: '2027-02-05', holiday_name: 'Nghỉ Tết Nguyên Đán (29 Tết)', is_paid: 1 },
-    { holiday_date: '2027-02-06', holiday_name: 'Mùng 1 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2027-02-07', holiday_name: 'Mùng 2 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2027-02-08', holiday_name: 'Mùng 3 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2027-02-09', holiday_name: 'Mùng 4 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2027-02-10', holiday_name: 'Nghỉ bù Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2027-04-16', holiday_name: 'Giỗ Tổ Hùng Vương (10/3 Âm lịch)', is_paid: 1 }
-  ],
-  2028: [
-    { holiday_date: '2028-01-25', holiday_name: 'Nghỉ Tết Nguyên Đán (30 Tết)', is_paid: 1 },
-    { holiday_date: '2028-01-26', holiday_name: 'Mùng 1 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2028-01-27', holiday_name: 'Mùng 2 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2028-01-28', holiday_name: 'Mùng 3 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2028-01-29', holiday_name: 'Mùng 4 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2028-04-04', holiday_name: 'Giỗ Tổ Hùng Vương (10/3 Âm lịch)', is_paid: 1 }
-  ],
-  2029: [
-    { holiday_date: '2029-02-12', holiday_name: 'Nghỉ Tết Nguyên Đán (29 Tết)', is_paid: 1 },
-    { holiday_date: '2029-02-13', holiday_name: 'Mùng 1 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2029-02-14', holiday_name: 'Mùng 2 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2029-02-15', holiday_name: 'Mùng 3 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2029-02-16', holiday_name: 'Mùng 4 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2029-04-23', holiday_name: 'Giỗ Tổ Hùng Vương (10/3 Âm lịch)', is_paid: 1 }
-  ],
-  2030: [
-    { holiday_date: '2030-02-02', holiday_name: 'Nghỉ Tết Nguyên Đán (30 Tết)', is_paid: 1 },
-    { holiday_date: '2030-02-03', holiday_name: 'Mùng 1 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2030-02-04', holiday_name: 'Mùng 2 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2030-02-05', holiday_name: 'Mùng 3 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2030-02-06', holiday_name: 'Mùng 4 Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2030-02-07', holiday_name: 'Nghỉ bù Tết Nguyên Đán', is_paid: 1 },
-    { holiday_date: '2030-04-12', holiday_name: 'Giỗ Tổ Hùng Vương (10/3 Âm lịch)', is_paid: 1 }
-  ]
+export {
+  DEFAULT_LEAVE_TYPES,
+  DEFAULT_SHIFTS,
+  LOCKED_PAYROLL_STATUSES,
+  LUNAR_HOLIDAYS_BY_YEAR,
+  STATUTORY_PAID_LEAVE_CODES,
+  buildDefaultHolidaysForYear,
+  computeLeavePricing,
+  computeNightHours,
+  computeNightOtWeight,
+  computePunchMetrics,
+  timeToMinutes,
+  vnNowParts
 };
 
-function buildDefaultHolidaysForYear(year) {
-  const yr = Number(year);
-  const fixed = [
-    { holiday_date: `${yr}-01-01`, holiday_name: 'Tết Dương lịch', is_paid: 1 },
-    { holiday_date: `${yr}-04-30`, holiday_name: 'Ngày Giải phóng miền Nam', is_paid: 1 },
-    { holiday_date: `${yr}-05-01`, holiday_name: 'Ngày Quốc tế Lao động', is_paid: 1 },
-    { holiday_date: `${yr}-09-02`, holiday_name: 'Ngày Quốc khánh', is_paid: 1 },
-    { holiday_date: `${yr}-09-03`, holiday_name: 'Nghỉ Quốc khánh (liền kề)', is_paid: 1 }
-  ];
-  const lunar = LUNAR_HOLIDAYS_BY_YEAR[yr] || [];
-  return [...fixed, ...lunar].sort((a, b) => a.holiday_date.localeCompare(b.holiday_date));
+export async function isAttendanceMonthLocked(month, year) {
+  const m = Number(month);
+  const y = Number(year);
+  if (!Number.isSafeInteger(m) || m < 1 || m > 12 || !Number.isSafeInteger(y) || y < 2000 || y > 2200) {
+    return false;
+  }
+  const locked = await PayrollPeriods.findOne({
+    salary_month: m,
+    salary_year: y,
+    status: { $in: LOCKED_PAYROLL_STATUSES }
+  }).lean();
+  return Boolean(locked);
 }
 
 const ensuredHolidayYears = new Set();
@@ -202,9 +119,6 @@ export async function ensureAttendanceDefaults() {
         for (const lt of existingTypes) {
           if (lt.id === undefined || lt.id === null) {
             await LeaveTypes.updateOne({ _id: lt._id }, { $set: { id: await nextId('leave_types') } });
-          }
-          if (lt.leave_code === 'SICK' && Number(lt.is_paid ?? 0) === 0) {
-            await LeaveTypes.updateOne({ _id: lt._id }, { $set: { is_paid: 1, updated_at: new Date() } });
           }
         }
         if (!existingTypes.some(lt => lt.leave_code === 'CHILD_MARRIAGE')) {
@@ -513,83 +427,6 @@ export async function resolveShift(shiftId = null) {
   return shifts.find(s => Number(s.is_default) === 1) || shifts[0];
 }
 
-export function computeNightHours(checkInDate, checkOutDate) {
-  if (!checkInDate || !checkOutDate) return 0;
-  const startMs = new Date(checkInDate).getTime();
-  const endMs = new Date(checkOutDate).getTime();
-  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return 0;
-  // VN night hours: 22:00 to 06:00 next day in UTC+7. Step in 1-min slices capped at 24h.
-  const totalMins = Math.min(24 * 60, Math.round((endMs - startMs) / 60000));
-  let nightMins = 0;
-  for (let i = 0; i < totalMins; i++) {
-    const vnMod = Math.floor((startMs + i * 60000 + TZ_OFFSET_MS) / 60000) % (24 * 60);
-    const mod = vnMod < 0 ? vnMod + 24 * 60 : vnMod;
-    if (mod >= 22 * 60 || mod < 6 * 60) nightMins++;
-  }
-  return Math.round((nightMins / 60) * 100) / 100;
-}
-
-export function computePunchMetrics({ checkInDate, checkOutDate = null, shift }) {
-  const shiftStartMin = timeToMinutes(shift?.start_time || '08:00');
-  let shiftEndMin = timeToMinutes(shift?.end_time || '17:30');
-  if (shiftEndMin <= shiftStartMin) shiftEndMin += 24 * 60;
-  const shiftWorkHours = Number(shift?.work_hours || 8);
-  const grace = Math.min(10, Math.max(0, Number(shift?.grace_minutes ?? 10)));
-
-  const inVn = vnNowParts(checkInDate);
-  const lateMinutes = Math.max(0, inVn.minutesOfDay - (shiftStartMin + grace));
-  if (!checkOutDate) {
-    return {
-      lateMinutes,
-      earlyLeaveMinutes: 0,
-      workedHours: 0,
-      overtimeHours: 0,
-      nightHours: 0,
-      workUnit: 0.5,
-      status: lateMinutes > 0 ? 'late' : 'present'
-    };
-  }
-
-  const outVn = vnNowParts(checkOutDate);
-  const inTimeMs = new Date(checkInDate).getTime();
-  const outTimeMs = new Date(checkOutDate).getTime();
-  const grossMins = Math.max(0, Math.round((outTimeMs - inTimeMs) / 60000));
-  const breakMins = (shift?.break_start && shift?.break_end)
-    ? Math.max(0, timeToMinutes(shift.break_end) - timeToMinutes(shift.break_start))
-    : 0;
-  const netMins = Math.max(0, grossMins - (grossMins > 300 ? breakMins : 0));
-  const workedHours = Math.round((netMins / 60) * 100) / 100;
-  const nightHours = computeNightHours(checkInDate, checkOutDate);
-
-  // Company policy: Saturday works morning half-day only (until break_start / 12:00) on full-day shifts.
-  const isSaturdayHalfDay = new Date(`${inVn.dateStr}T00:00:00Z`).getUTCDay() === 6 && shiftWorkHours >= 7;
-  const effectiveEndMin = isSaturdayHalfDay
-    ? timeToMinutes(shift?.break_start || '12:00')
-    : shiftEndMin;
-
-  // Elapsed minutes relative to check-in date for overnight shifts
-  let outMinRelative = outVn.minutesOfDay;
-  if (outTimeMs > inTimeMs && outVn.dateStr !== inVn.dateStr) {
-    outMinRelative += 24 * 60;
-  }
-  const earlyLeaveMinutes = Math.max(0, effectiveEndMin - outMinRelative);
-  const overtimeHours = outMinRelative > effectiveEndMin + 30
-    ? Math.round(((outMinRelative - effectiveEndMin) / 60) * 100) / 100
-    : 0;
-
-  let workUnit = 0;
-  if (workedHours >= shiftWorkHours * 0.75) workUnit = 1;
-  else if (workedHours >= shiftWorkHours * 0.35) workUnit = 0.5;
-  else if (workedHours > 0) workUnit = 0.25;
-
-  let status = 'present';
-  if (lateMinutes > 0 && earlyLeaveMinutes > 0) status = 'late_and_early';
-  else if (lateMinutes > 0) status = 'late';
-  else if (earlyLeaveMinutes > 0) status = 'early_leave';
-
-  return { lateMinutes, earlyLeaveMinutes, workedHours, overtimeHours, nightHours, workUnit, status };
-}
-
 export async function recordAttendancePunch({
   employee,
   method,
@@ -652,6 +489,7 @@ export async function recordAttendancePunch({
       worked_hours: 0,
       overtime_hours: 0,
       night_hours: 0,
+      night_ot_hours: 0,
       work_unit: 0.5,
       status: metrics.status,
       location,
@@ -696,6 +534,7 @@ export async function recordAttendancePunch({
     worked_hours: metrics.workedHours,
     overtime_hours: metrics.overtimeHours,
     night_hours: metrics.nightHours,
+    night_ot_hours: metrics.nightOtHours,
     work_unit: metrics.workUnit,
     status: metrics.status,
     location,
@@ -709,7 +548,7 @@ export async function recordAttendancePunch({
   return { action: 'check_out', record: updated, shift: checkInShift, employee, confidence };
 }
 
-export async function buildMonthlyTimesheet({ month, year, branch_id = '', department_id = '', employee_id = '', q = '' }) {
+export async function buildMonthlyTimesheet({ month, year, branch_id = '', department_id = '', employee_id = '', employeeId = '', q = '' }) {
   await ensureAttendanceDefaults();
   const m = Math.max(1, Math.min(12, Number(month || vnNowParts().month)));
   const y = Number(year || vnNowParts().year);
@@ -719,8 +558,14 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
   const startDateStr = `${prefix}-01`;
   const endDateStr = `${prefix}-${String(daysInMonth).padStart(2, '0')}`;
 
-  let employees = await getActiveEmployeesEnriched();
-  if (employee_id) employees = employees.filter(e => Number(e.id) === Number(employee_id));
+  const targetEmployeeId = employeeId || employee_id || '';
+  let employees;
+  if (targetEmployeeId) {
+    const singleEmp = await employeeById(targetEmployeeId);
+    employees = singleEmp ? [singleEmp] : [];
+  } else {
+    employees = await getActiveEmployeesEnriched();
+  }
   if (branch_id) employees = employees.filter(e => Number(e.branch_id) === Number(branch_id));
   if (department_id) employees = employees.filter(e => Number(e.department_id) === Number(department_id));
   if (q) {
@@ -731,13 +576,21 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
     );
   }
 
+  const recordFilter = { work_date: { $gte: startDateStr, $lte: endDateStr } };
+  const leaveFilter = {
+    status: 'approved',
+    start_date: { $lte: endDateStr },
+    end_date: { $gte: startDateStr }
+  };
+  if (targetEmployeeId) {
+    const variants = idVariants(targetEmployeeId);
+    recordFilter.employee_id = { $in: variants };
+    leaveFilter.employee_id = { $in: variants };
+  }
+
   const [initialRecords, approvedLeaves, holidays, leaveTypes] = await Promise.all([
-    AttendanceRecords.find({ work_date: { $gte: startDateStr, $lte: endDateStr } }).lean(),
-    LeaveRequests.find({
-      status: 'approved',
-      start_date: { $lte: endDateStr },
-      end_date: { $gte: startDateStr }
-    }).lean(),
+    AttendanceRecords.find(recordFilter).lean(),
+    LeaveRequests.find(leaveFilter).lean(),
     PublicHolidays.find({ holiday_date: { $gte: startDateStr, $lte: endDateStr } }).lean(),
     LeaveTypes.find({}).lean()
   ]);
@@ -749,8 +602,33 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
     }
   }
   const records = syncedAny > 0
-    ? await AttendanceRecords.find({ work_date: { $gte: startDateStr, $lte: endDateStr } }).lean()
+    ? await AttendanceRecords.find(recordFilter).lean()
     : initialRecords;
+
+  // Group records and leaves by employee_id in O(R + L) so timesheet assembly is O(N + R + L)
+  const recordsByEmployee = new Map();
+  for (const r of records) {
+    const empId = Number(r.employee_id);
+    if (!Number.isFinite(empId)) continue;
+    let list = recordsByEmployee.get(empId);
+    if (!list) {
+      list = [];
+      recordsByEmployee.set(empId, list);
+    }
+    list.push(r);
+  }
+
+  const leavesByEmployee = new Map();
+  for (const l of approvedLeaves) {
+    const empId = Number(l.employee_id);
+    if (!Number.isFinite(empId)) continue;
+    let list = leavesByEmployee.get(empId);
+    if (!list) {
+      list = [];
+      leavesByEmployee.set(empId, list);
+    }
+    list.push(l);
+  }
 
   const leaveTypeMap = new Map(hydrateLegacyIds('leave_types', leaveTypes).map(t => [Number(t.id), t]));
   const holidayMap = new Map(holidays.map(h => [h.holiday_date, h]));
@@ -766,9 +644,9 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
 
   const rows = employees.map(emp => {
     const empId = Number(emp.id);
-    const empRecords = records.filter(r => Number(r.employee_id) === empId);
+    const empRecords = recordsByEmployee.get(empId) || [];
     const recByDate = new Map(empRecords.map(r => [r.work_date, r]));
-    const empLeaves = approvedLeaves.filter(l => Number(l.employee_id) === empId);
+    const empLeaves = leavesByEmployee.get(empId) || [];
     const joinDateStr = emp.join_date ? vnNowParts(emp.join_date).dateStr : null;
 
     const days = {};
@@ -780,11 +658,12 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
     let lateMinutesTotal = 0;
     let totalWorkUnits = 0;
     let overtimeHours = 0;
+    let unapprovedOtHours = 0;
     let overtimeWeightedHours = 0;
     let nightHoursTotal = 0;
     let workedHoursTotal = 0;
 
-    // Map approved OT requests by date to avoid double-counting raw punch OT on the same date
+    // Map approved OT requests by date
     const approvedOtByDate = new Map();
     for (const l of empLeaves) {
       if (l.request_kind === 'overtime') {
@@ -800,7 +679,7 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
       const rec = recByDate.get(dateStr);
       const holiday = holidayMap.get(dateStr);
       const isHoliday = Boolean(holiday && Number(holiday.is_paid ?? 1) === 1);
-      const otMultiplier = isHoliday ? 3.0 : dow === 0 ? 2.0 : 1.5;
+      const dayType = isHoliday ? 'holiday' : dow === 0 ? 'sunday' : 'regular';
       const reqOtHours = approvedOtByDate.get(dateStr) || 0;
       const leave = empLeaves.find(l => l.request_kind !== 'overtime' && l.start_date <= dateStr && l.end_date >= dateStr);
 
@@ -811,19 +690,97 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
           if (isPaid) {
             paidLeaveDays += unit;
             totalWorkUnits += unit;
+            if (unit < dayScale) {
+              unpaidLeaveDays += Math.round((dayScale - unit) * 100) / 100;
+            }
           } else {
             unpaidLeaveDays += dayScale;
           }
           days[d] = { type: rec.status, label: rec.check_out_label || (isPaid ? 'Nghỉ phép hưởng lương' : 'Nghỉ không lương'), unit };
+        } else if (isHoliday) {
+          // Paid holiday with actual punch: preserve paid holiday unit (100%) AND add holiday OT (300% day / 390% night)
+          const holidayUnit = dow !== 0 ? dayScale : 0;
+          if (holidayUnit > 0) {
+            holidayDays += holidayUnit;
+            totalWorkUnits += holidayUnit;
+          }
+          const worked = Number(rec.worked_hours || 0);
+          const punchOt = Number(rec.overtime_hours || 0);
+          const holidayOtHours = reqOtHours > 0 ? reqOtHours : Math.max(worked, punchOt);
+          const dayNight = Number(rec.night_hours || 0);
+          const nightOtHours = Math.min(holidayOtHours, dayNight);
+          const otCalc = computeNightOtWeight({
+            otHours: holidayOtHours,
+            nightOtHours,
+            normalNightHours: 0,
+            dayType: 'holiday'
+          });
+          workedHoursTotal += worked;
+          overtimeHours += holidayOtHours;
+          overtimeWeightedHours += otCalc.weightedHours;
+          nightHoursTotal += dayNight;
+          presentDays++;
+          days[d] = {
+            type: rec.status || 'present',
+            is_holiday: true,
+            label: holiday.holiday_name,
+            unit: holidayUnit,
+            check_in: rec.check_in_label,
+            check_out: rec.check_out_label,
+            late_minutes: 0,
+            overtime_hours: holidayOtHours,
+            method: rec.check_in_method
+          };
+        } else if (dow === 0) {
+          // Sunday actual punch: weekly rest day (0 regular unit) + Sunday OT (200% day / 270% night)
+          const worked = Number(rec.worked_hours || 0);
+          const punchOt = Number(rec.overtime_hours || 0);
+          const sundayOtHours = reqOtHours > 0 ? reqOtHours : Math.max(worked, punchOt);
+          const dayNight = Number(rec.night_hours || 0);
+          const nightOtHours = Math.min(sundayOtHours, dayNight);
+          const otCalc = computeNightOtWeight({
+            otHours: sundayOtHours,
+            nightOtHours,
+            normalNightHours: 0,
+            dayType: 'sunday'
+          });
+          workedHoursTotal += worked;
+          overtimeHours += sundayOtHours;
+          overtimeWeightedHours += otCalc.weightedHours;
+          nightHoursTotal += dayNight;
+          presentDays++;
+          days[d] = {
+            type: rec.status || 'present',
+            is_sunday: true,
+            unit: 0,
+            check_in: rec.check_in_label,
+            check_out: rec.check_out_label,
+            late_minutes: 0,
+            overtime_hours: sundayOtHours,
+            method: rec.check_in_method
+          };
         } else {
+          // Regular weekday / Saturday punch: only approved OT counts toward payable overtime_weighted_hours;
+          // unapproved raw punch OT is tracked separately in unapproved_ot_hours.
           const unit = Number(rec.work_unit ?? (rec.check_out_time ? dayScale : 0.5));
           totalWorkUnits += unit;
           workedHoursTotal += Number(rec.worked_hours || 0);
           const punchOt = Number(rec.overtime_hours || 0);
-          const dayOt = reqOtHours > 0 ? Math.max(punchOt, reqOtHours) : punchOt;
+          const dayOt = reqOtHours;
+          const dayUnapprovedOt = Math.max(0, Math.round((punchOt - reqOtHours) * 100) / 100);
           const dayNight = Number(rec.night_hours || 0);
+          const recNightOt = Number(rec.night_ot_hours || 0);
+          const paidNightOt = Math.min(dayOt, recNightOt);
+          const normalNight = Math.max(0, Math.round((dayNight - recNightOt) * 100) / 100);
+          const otCalc = computeNightOtWeight({
+            otHours: dayOt,
+            nightOtHours: paidNightOt,
+            normalNightHours: normalNight,
+            dayType: 'regular'
+          });
           overtimeHours += dayOt;
-          overtimeWeightedHours += dayOt * otMultiplier + dayNight * 0.3;
+          unapprovedOtHours += dayUnapprovedOt;
+          overtimeWeightedHours += otCalc.weightedHours;
           nightHoursTotal += dayNight;
           if (rec.status === 'late' || rec.status === 'late_and_early' || Number(rec.late_minutes || 0) > 0) {
             lateCount++;
@@ -837,6 +794,7 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
             check_out: rec.check_out_label,
             late_minutes: rec.late_minutes || 0,
             overtime_hours: dayOt,
+            unapproved_ot_hours: dayUnapprovedOt,
             method: rec.check_in_method
           };
         }
@@ -845,7 +803,7 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
         totalWorkUnits += dayScale;
         if (reqOtHours > 0) {
           overtimeHours += reqOtHours;
-          overtimeWeightedHours += reqOtHours * 3.0;
+          overtimeWeightedHours += computeNightOtWeight({ otHours: reqOtHours, dayType: 'holiday' }).weightedHours;
         }
         days[d] = { type: 'holiday', label: holiday.holiday_name, unit: dayScale };
       } else if (leave && dow !== 0) {
@@ -865,26 +823,27 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
       } else if (dow === 0) {
         if (reqOtHours > 0) {
           overtimeHours += reqOtHours;
-          overtimeWeightedHours += reqOtHours * 2.0;
+          overtimeWeightedHours += computeNightOtWeight({ otHours: reqOtHours, dayType: 'sunday' }).weightedHours;
         }
         days[d] = { type: 'weekend', unit: 0, overtime_hours: reqOtHours };
       } else if (dateStr < todayStr && (!joinDateStr || dateStr >= joinDateStr)) {
         if (reqOtHours > 0) {
           overtimeHours += reqOtHours;
-          overtimeWeightedHours += reqOtHours * otMultiplier;
+          overtimeWeightedHours += computeNightOtWeight({ otHours: reqOtHours, dayType }).weightedHours;
         }
         unpaidLeaveDays += dayScale;
         days[d] = { type: 'unpaid_leave', label: 'Nghỉ không phép (không lương)', unit: 0 };
       } else {
         if (reqOtHours > 0) {
           overtimeHours += reqOtHours;
-          overtimeWeightedHours += reqOtHours * otMultiplier;
+          overtimeWeightedHours += computeNightOtWeight({ otHours: reqOtHours, dayType }).weightedHours;
         }
         days[d] = { type: 'empty', unit: 0 };
       }
     }
 
     const totalOt = Math.round(overtimeHours * 100) / 100;
+    const totalUnapprovedOt = Math.round(unapprovedOtHours * 100) / 100;
     const totalOtWeighted = Math.round(overtimeWeightedHours * 100) / 100;
     return {
       employee_id: empId,
@@ -903,6 +862,7 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
       worked_hours: Math.round(workedHoursTotal * 100) / 100,
       night_hours: Math.round(nightHoursTotal * 100) / 100,
       overtime_hours: totalOt,
+      unapproved_ot_hours: totalUnapprovedOt,
       overtime_weighted_hours: totalOtWeighted,
       payable_work_days: Math.round(totalWorkUnits * 100) / 100,
       days
@@ -979,11 +939,16 @@ export async function getEmployeeLeaveBalance(employeeId, year = vnNowParts().ye
       const s = String(r.start_date || '').slice(0, 10);
       const e = String(r.end_date || '').slice(0, 10);
       if (s >= start && e <= end) {
-        usedAnnual += Number(r.total_days) || 0;
+        const paidUsed = (r.paid_days !== undefined && r.paid_days !== null)
+          ? Number(r.paid_days)
+          : Number(r.total_days);
+        usedAnnual += Math.max(0, paidUsed || 0);
       } else {
         const clampedStart = s < start ? start : s;
         const clampedEnd = e > end ? end : e;
-        usedAnnual += await countWorkingLeaveDays(clampedStart, clampedEnd);
+        const clampedDays = await countWorkingLeaveDays(clampedStart, clampedEnd);
+        const paidCap = (r.paid_days !== undefined && r.paid_days !== null) ? Number(r.paid_days) : clampedDays;
+        usedAnnual += Math.max(0, Math.min(clampedDays, paidCap));
       }
     }
   }
@@ -1024,9 +989,10 @@ export async function syncApprovedLeaveToAttendance(leaveRequest, reviewerUserId
   }).lean();
   const paidHolidaySet = new Set(holidays.filter(h => Number(h.is_paid ?? 1) === 1).map(h => h.holiday_date));
 
-  const leaveLabel = isPaid
-    ? (leaveRequest.leave_name || lt?.leave_name || 'Nghỉ phép hưởng lương')
-    : (leaveRequest.leave_name || 'Nghỉ không phép (không lương)');
+  const paidLabel = leaveRequest.leave_name || lt?.leave_name || 'Nghỉ phép hưởng lương';
+  const unpaidLabel = 'Nghỉ không phép (không lương)';
+  const hasExplicitSplit = leaveRequest.paid_days !== undefined && leaveRequest.paid_days !== null && Number(leaveRequest.unpaid_days || 0) > 0;
+  let remainingPaidDays = hasExplicitSplit ? Math.max(0, Number(leaveRequest.paid_days) || 0) : null;
   let synced = 0;
 
   for (let cur = new Date(start); cur <= end; cur.setUTCDate(cur.getUTCDate() + 1)) {
@@ -1040,7 +1006,25 @@ export async function syncApprovedLeaveToAttendance(leaveRequest, reviewerUserId
     }).lean();
     if (existing) continue;
 
-    const unit = isPaid ? (dow === 6 ? 0.5 : 1) : 0;
+    const dayScale = dow === 6 ? 0.5 : 1;
+    let dayIsPaid = isPaid;
+    let unit = isPaid ? dayScale : 0;
+    if (hasExplicitSplit) {
+      if (remainingPaidDays >= dayScale) {
+        dayIsPaid = true;
+        unit = dayScale;
+        remainingPaidDays = Math.round((remainingPaidDays - dayScale) * 100) / 100;
+      } else if (remainingPaidDays > 0) {
+        dayIsPaid = true;
+        unit = remainingPaidDays;
+        remainingPaidDays = 0;
+      } else {
+        dayIsPaid = false;
+        unit = 0;
+      }
+    }
+
+    const leaveLabel = dayIsPaid ? paidLabel : unpaidLabel;
     await AttendanceRecords.create({
       id: await nextId('attendance_records'),
       company_id: 1,
@@ -1054,12 +1038,12 @@ export async function syncApprovedLeaveToAttendance(leaveRequest, reviewerUserId
       check_in_method: 'leave',
       check_out_method: 'leave',
       check_in_confidence: null,
-      worked_hours: isPaid ? (dow === 6 ? 4 : 8) : 0,
+      worked_hours: dayIsPaid ? Math.round(unit * 8 * 100) / 100 : 0,
       work_unit: unit,
       late_minutes: 0,
       early_leave_minutes: 0,
       overtime_hours: 0,
-      status: isPaid ? 'paid_leave' : 'unpaid_leave',
+      status: dayIsPaid ? 'paid_leave' : 'unpaid_leave',
       leave_request_id: Number(leaveRequest.id),
       notes: `Đơn nghỉ phép đã duyệt (#${leaveRequest.id}): ${leaveLabel}`,
       created_by: reviewerUserId || null,
