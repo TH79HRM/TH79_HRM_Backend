@@ -2,29 +2,73 @@ import { rawModel } from '../models/raw.js';
 import { recoveredLegacyId } from './legacySeedIdentity.js';
 
 /**
- * Return the next numeric legacy ID for a migrated collection.
+ * Reserve `count` sequential numeric legacy IDs for a collection.
  *
- * Older Mongo conversions may have documents without the old MySQL `id` field.
- * The previous counter implementation only inspected numeric `id` values already
- * stored in MongoDB. That allowed a newly-created branch to receive id=1 even
- * though CN001 (Trụ sở chính) is the recovered legacy id=1.
+ * Fast path: when `_counters` already has a counter document for `collectionName`,
+ * perform a single atomic `findOneAndUpdate` ($inc) without scanning the target
+ * collection.
  *
- * We now calculate a safe floor from both persisted ids and the deterministic
- * legacy identity catalog before incrementing the counter. Existing stale
- * counters are automatically raised with $max.
+ * Cold-start path (first time a collection counter is created): seed `seq` from
+ * the highest existing numeric `id` via `.findOne().sort({ id: -1 }).select({ id: 1 })`,
+ * falling back to legacy identity recovery only if no persisted numeric `id` exists.
  */
-export async function nextId(collectionName) {
+export async function nextIds(collectionName, count = 1) {
+  const n = Math.max(1, Math.floor(Number(count) || 1));
   const Counter = rawModel('_counters');
-  const Collection = rawModel(collectionName);
 
-  const rows = await Collection.find({}).lean();
-  let maxUsed = 0;
-  for (const row of rows) {
-    const recovered = recoveredLegacyId(collectionName, row);
-    const values = [row?.id, recovered];
-    for (const value of values) {
-      const n = Number(value);
-      if (Number.isFinite(n) && n > maxUsed) maxUsed = n;
+  // Fast path: counter already initialized -> single atomic increment
+  const fast = await Counter.findOneAndUpdate(
+    { collection: collectionName },
+    { $inc: { seq: n } },
+    { new: true }
+  ).lean();
+
+  if (fast && Number.isFinite(Number(fast.seq))) {
+    const end = Number(fast.seq);
+    const start = end - n + 1;
+    return Array.from({ length: n }, (_, idx) => start + idx);
+  }
+
+  // First creation path: determine max existing id without full-collection scan
+  const Collection = rawModel(collectionName);
+  const topNumeric = await Collection.findOne({ id: { $type: 'number' } })
+    .sort({ id: -1 })
+    .select({ id: 1 })
+    .lean();
+  let maxUsed = Number.isFinite(Number(topNumeric?.id)) ? Number(topNumeric.id) : 0;
+
+  if (maxUsed === 0) {
+    const topAny = await Collection.findOne({ id: { $ne: null } })
+      .sort({ id: -1 })
+      .select({ id: 1 })
+      .lean();
+    if (Number.isFinite(Number(topAny?.id))) {
+      maxUsed = Number(topAny.id);
+    }
+  }
+
+  // Only inspect legacy seed identities when no persisted numeric `id` exists yet
+  if (maxUsed === 0) {
+    const sample = await Collection.find(
+      {},
+      {
+        id: 1,
+        employee_code: 1,
+        branch_code: 1,
+        department_code: 1,
+        position_code: 1,
+        status_code: 1,
+        type_code: 1
+      }
+    )
+      .limit(500)
+      .lean();
+    for (const row of sample) {
+      const recovered = recoveredLegacyId(collectionName, row);
+      for (const value of [row?.id, recovered]) {
+        const num = Number(value);
+        if (Number.isFinite(num) && num > maxUsed) maxUsed = num;
+      }
     }
   }
 
@@ -39,8 +83,19 @@ export async function nextId(collectionName) {
 
   const updated = await Counter.findOneAndUpdate(
     { collection: collectionName },
-    { $inc: { seq: 1 } },
+    { $inc: { seq: n } },
     { new: true }
-  );
-  return Number(updated.seq);
+  ).lean();
+
+  const end = Number(updated.seq);
+  const start = end - n + 1;
+  return Array.from({ length: n }, (_, idx) => start + idx);
+}
+
+/**
+ * Return the next numeric legacy ID for a collection.
+ */
+export async function nextId(collectionName) {
+  const [id] = await nextIds(collectionName, 1);
+  return id;
 }
