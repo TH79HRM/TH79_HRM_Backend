@@ -658,10 +658,15 @@ async function upsertSalaryProfile(employeeId, body = {}) {
   ];
   if (!salaryKeys.some(k => Object.prototype.hasOwnProperty.call(body, k))) return;
 
+  const hasExplicitIns =
+    Object.prototype.hasOwnProperty.call(body, 'insurance_salary') &&
+    body.insurance_salary !== '' &&
+    body.insurance_salary !== null &&
+    body.insurance_salary !== undefined;
   const payload = {
     base_salary: salaryNumber(body.base_salary),
     probation_salary: salaryNumber(body.probation_salary),
-    insurance_salary: salaryNumber(body.insurance_salary || body.base_salary),
+    insurance_salary: hasExplicitIns ? salaryNumber(body.insurance_salary) : salaryNumber(body.base_salary),
     lunch_allowance: salaryNumber(body.lunch_allowance),
     fuel_allowance: salaryNumber(body.fuel_allowance),
     phone_allowance: salaryNumber(body.phone_allowance),
