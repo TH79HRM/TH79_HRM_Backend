@@ -9,7 +9,7 @@ import { nextId } from '../utils/id.js';
 import { idVariants } from '../utils/legacyId.js';
 import { audit } from '../services/auditService.js';
 import { env } from '../config/env.js';
-import { enrichEmployees } from '../services/employeeService.js';
+import { enrichEmployees, employeeById } from '../services/employeeService.js';
 import { canAccessContractFile } from '../services/essHelpers.js';
 import { assertValid, isValidDate, isValidNumber } from '../utils/validation.js';
 import {
@@ -41,12 +41,12 @@ router.get('/', can('contract.view'), async (req, res) => {
 });
 
 router.post('/', can('contract.manage'), async (req, res) => {
-  const employeeId = Number(req.body.employee_id);
+  const employee = await employeeById(req.body.employee_id);
+  assertValid(employee && Number.isSafeInteger(Number(employee.id)) && Number(employee.id) > 0, 'Không tìm thấy nhân viên.');
+  const employeeId = Number(employee.id);
   const contractTypeId = Number(req.body.contract_type_id);
-  assertValid(Number.isSafeInteger(employeeId) && employeeId > 0, 'Vui lòng chọn nhân viên hợp lệ.');
   assertValid(Number.isSafeInteger(contractTypeId) && contractTypeId > 0, 'Vui lòng chọn loại hợp đồng hợp lệ.');
-  assertValid(await Employees.findOne({ id: employeeId }).lean(), 'Không tìm thấy nhân viên.');
-  assertValid(await ContractTypes.findOne({ id: contractTypeId, status: 'active' }).lean(), 'Loại hợp đồng không hợp lệ.');
+  assertValid(await ContractTypes.findOne({ id: { $in: idVariants(contractTypeId) }, status: 'active' }).lean(), 'Loại hợp đồng không hợp lệ.');
   assertValid(isValidDate(req.body.start_date), 'Ngày bắt đầu hợp đồng không hợp lệ.');
   if (req.body.end_date) {
     assertValid(isValidDate(req.body.end_date), 'Ngày kết thúc hợp đồng không hợp lệ.');

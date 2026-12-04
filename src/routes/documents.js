@@ -8,6 +8,8 @@ import { nextId } from '../utils/id.js';
 import { idVariants } from '../utils/legacyId.js';
 import { hydrateLegacyId } from '../utils/legacySeedIdentity.js';
 import { audit } from '../services/auditService.js';
+import { employeeById } from '../services/employeeService.js';
+import { getLookupRows } from '../services/lookupCache.js';
 import { env } from '../config/env.js';
 import { assertValid, isValidDate } from '../utils/validation.js';
 import {
@@ -35,11 +37,24 @@ const upload = multer({
 
 router.post('/upload', can('document.upload'), upload.single('file'), async (req, res, next) => {
   try {
-    const employeeId = Number(req.body.employee_id);
-    const typeId = Number(req.body.document_type_id);
-    assertValid(Number.isSafeInteger(employeeId)&&employeeId>0&&Number.isSafeInteger(typeId)&&typeId>0&&req.file, 'Thiếu nhân viên, loại hồ sơ hoặc tệp PDF/ảnh.');
-    assertValid(await Employees.findOne({id:{$in:idVariants(employeeId)}}).lean(), 'Không tìm thấy nhân viên.');
-    assertValid(await DocumentTypes.findOne({id:{$in:idVariants(typeId)},status:'active'}).lean(), 'Loại hồ sơ không hợp lệ.');
+    assertValid(req.body.employee_id && req.body.document_type_id && req.file, 'Thiếu nhân viên, loại hồ sơ hoặc tệp PDF/ảnh.');
+    const employee = await employeeById(req.body.employee_id);
+    assertValid(employee, 'Không tìm thấy nhân viên.');
+    let employeeId = Number(employee.id);
+    if (!Number.isSafeInteger(employeeId) || employeeId <= 0) {
+      employeeId = await nextId('employees');
+      await Employees.updateOne({ _id: employee._id }, { $set: { id: employeeId, updated_at: new Date() } });
+    }
+
+    const rawTypeId = String(req.body.document_type_id).trim();
+    const docTypes = await getLookupRows('document_types');
+    const docType = docTypes.find(t =>
+      (Number.isFinite(Number(rawTypeId)) && Number(t.id) === Number(rawTypeId)) ||
+      String(t._id) === rawTypeId
+    );
+    assertValid(docType && (docType.status === 'active' || !docType.status), 'Loại hồ sơ không hợp lệ.');
+    const typeId = Number(docType.id);
+    assertValid(Number.isSafeInteger(typeId) && typeId > 0, 'Loại hồ sơ không hợp lệ.');
     if(req.body.expiry_date)assertValid(isValidDate(String(req.body.expiry_date).slice(0,10)),'Ngày hết hạn hồ sơ không hợp lệ.');
     if(req.body.note!==undefined)assertValid(String(req.body.note).length<=2000,'Ghi chú hồ sơ không được vượt quá 2.000 ký tự.');
 
