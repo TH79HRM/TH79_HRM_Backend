@@ -401,3 +401,126 @@ export function calculatePayrollItem(item = {}, employee = null, settings = null
     manual_deductions: preserveManual
   };
 }
+
+export const ADJUSTMENT_FIELD_LABELS = {
+  actual_work_days: 'Ngày công thực tế',
+  overtime_hours: 'Giờ tăng ca (OT)',
+  overtime_pay: 'Tiền tăng ca (OT)',
+  allowance_total: 'Phụ cấp kỳ này',
+  bonus: 'Thưởng',
+  other_income: 'Thu nhập khác',
+  tax_dependents: 'Số người phụ thuộc',
+  social_insurance_employee: 'BHXH NLĐ',
+  health_insurance_employee: 'BHYT NLĐ',
+  unemployment_insurance_employee: 'BHTN NLĐ',
+  personal_income_tax: 'Thuế TNCN',
+  advance_deduction: 'Tạm ứng',
+  other_deduction: 'Khấu trừ khác'
+};
+
+export const MIN_ADJUSTMENT_REASON_LENGTH = 5;
+
+function valuesDifferForField(field, beforeVal, afterVal) {
+  const prev = Number(beforeVal) || 0;
+  const next = Number(afterVal) || 0;
+  if (field === 'actual_work_days' || field === 'overtime_hours') {
+    return Math.abs(prev - next) > 1e-6;
+  }
+  return roundMoney(prev) !== roundMoney(next);
+}
+
+/**
+ * Requires an accounting reason (>= 5 chars) whenever any manual payroll adjustment field changes
+ * outside force_auto recalculation, and appends structured audit entries (capped at 50).
+ */
+export function validateAndBuildAdjustmentLogs({
+  beforeItem = {},
+  afterPatch = {},
+  body = {},
+  actor = 'system',
+  proofDataUrl = null,
+  proofFileName = null,
+  now = new Date()
+}) {
+  const existingLogs = Array.isArray(beforeItem.adjustment_logs) ? beforeItem.adjustment_logs : [];
+  const existingReasons =
+    beforeItem.adjustment_reasons && typeof beforeItem.adjustment_reasons === 'object'
+      ? { ...beforeItem.adjustment_reasons }
+      : {};
+
+  const forceAuto = Boolean(body?.force_auto);
+  const changedFields = Object.keys(ADJUSTMENT_FIELD_LABELS).filter(
+    k => Object.prototype.hasOwnProperty.call(body || {}, k) && valuesDifferForField(k, beforeItem[k], afterPatch[k])
+  );
+
+  const sharedReason = String(body?.reason ?? '').trim().slice(0, 500);
+  if (forceAuto) {
+    return {
+      ok: true,
+      changedFields,
+      entries: [],
+      adjustmentLogs: existingLogs,
+      adjustmentReasons: existingReasons,
+      reason: sharedReason || 'Khôi phục tính tự động BH/TNCN'
+    };
+  }
+
+  if (changedFields.length === 0) {
+    return {
+      ok: true,
+      changedFields: [],
+      entries: [],
+      adjustmentLogs: existingLogs,
+      adjustmentReasons: existingReasons,
+      reason: sharedReason || 'Cập nhật ghi chú dòng lương'
+    };
+  }
+
+  const perField = body?.field_reasons && typeof body.field_reasons === 'object' ? body.field_reasons : {};
+  const cleanFileName = proofFileName ? String(proofFileName).trim().slice(0, 120) : null;
+  const nowIso = now instanceof Date ? now.toISOString() : String(now);
+  const actorText = String(actor || 'system').trim() || 'system';
+
+  const entries = [];
+  for (const field of changedFields) {
+    const fieldReason = String(perField[field] ?? sharedReason).trim().slice(0, 500);
+    if (fieldReason.length < MIN_ADJUSTMENT_REASON_LENGTH) {
+      return {
+        ok: false,
+        status: 400,
+        message: `Vui lòng nhập lý do điều chỉnh "${ADJUSTMENT_FIELD_LABELS[field]}" cho kế toán (tối thiểu ${MIN_ADJUSTMENT_REASON_LENGTH} ký tự).`
+      };
+    }
+    const oldValue = Number(beforeItem[field]) || 0;
+    const newValue = Number(afterPatch[field]) || 0;
+    const entry = {
+      field,
+      label: ADJUSTMENT_FIELD_LABELS[field] || field,
+      old_value: oldValue,
+      new_value: newValue,
+      reason: fieldReason,
+      proof_data_url: proofDataUrl || null,
+      proof_file_name: cleanFileName,
+      actor: actorText,
+      at: nowIso
+    };
+    entries.push(entry);
+    existingReasons[field] = {
+      reason: fieldReason,
+      actor: actorText,
+      at: nowIso,
+      old_value: oldValue,
+      new_value: newValue,
+      proof_file_name: cleanFileName
+    };
+  }
+
+  return {
+    ok: true,
+    changedFields,
+    entries,
+    adjustmentLogs: [...existingLogs, ...entries].slice(-50),
+    adjustmentReasons: existingReasons,
+    reason: entries[0]?.reason || sharedReason
+  };
+}

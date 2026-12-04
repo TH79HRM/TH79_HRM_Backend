@@ -7,7 +7,8 @@ import {
   computeCalendarStandardWorkDays,
   normalizePayrollSettings,
   calculatePit,
-  calculatePayrollItem
+  calculatePayrollItem,
+  validateAndBuildAdjustmentLogs
 } from '../src/services/payrollEngine.js';
 
 test('PIT 2026 5-bracket progressive boundaries (11 boundary cases)', () => {
@@ -409,4 +410,63 @@ test('normalizePayrollSettings preserves version, effective_from, and resolves H
   assert.equal(s.si_floor, 4_730_000);
   assert.equal(s.si_bhxh_bhyt_cap, 50_600_000);
   assert.equal(s.si_bhtn_cap, 94_600_000);
+});
+
+test('validateAndBuildAdjustmentLogs requires >= 5 char reason for manual adjustments and records actor/old/new/proof', () => {
+  const beforeItem = { actual_work_days: 24, bonus: 0, advance_deduction: 0, note: 'Cũ' };
+
+  const missingReason = validateAndBuildAdjustmentLogs({
+    beforeItem,
+    afterPatch: { ...beforeItem, bonus: 500_000 },
+    body: { bonus: 500_000, reason: '' },
+    actor: 'admin'
+  });
+  assert.equal(missingReason.ok, false);
+  assert.equal(missingReason.status, 400);
+
+  const shortReason = validateAndBuildAdjustmentLogs({
+    beforeItem,
+    afterPatch: { ...beforeItem, advance_deduction: 200_000 },
+    body: { advance_deduction: 200_000, reason: 'tam' },
+    actor: 'admin'
+  });
+  assert.equal(shortReason.ok, false);
+  assert.equal(shortReason.status, 400);
+
+  const valid = validateAndBuildAdjustmentLogs({
+    beforeItem,
+    afterPatch: { ...beforeItem, bonus: 500_000, advance_deduction: 200_000 },
+    body: { bonus: 500_000, advance_deduction: 200_000, reason: 'Thưởng KPI tháng 12 và trừ tạm ứng' },
+    actor: 'ketoan1',
+    proofDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    proofFileName: 'quyet-dinh-thuong.png',
+    now: new Date('2026-12-04T08:00:00.000Z')
+  });
+  assert.equal(valid.ok, true);
+  assert.equal(valid.entries.length, 2);
+  assert.equal(valid.entries[0].field, 'bonus');
+  assert.equal(valid.entries[0].old_value, 0);
+  assert.equal(valid.entries[0].new_value, 500_000);
+  assert.equal(valid.entries[0].actor, 'ketoan1');
+  assert.equal(valid.entries[0].proof_file_name, 'quyet-dinh-thuong.png');
+  assert.equal(valid.adjustmentReasons.advance_deduction.new_value, 200_000);
+
+  // Note-only update without manual amount/day change does not require adjustment reason
+  const noteOnly = validateAndBuildAdjustmentLogs({
+    beforeItem,
+    afterPatch: { ...beforeItem },
+    body: { note: 'Đã kiểm tra' },
+    actor: 'ketoan1'
+  });
+  assert.equal(noteOnly.ok, true);
+  assert.equal(noteOnly.entries.length, 0);
+
+  // force_auto recalculation is exempt from manual adjustment reason requirement
+  const forceAuto = validateAndBuildAdjustmentLogs({
+    beforeItem,
+    afterPatch: { ...beforeItem, personal_income_tax: 150_000 },
+    body: { personal_income_tax: 150_000, force_auto: true },
+    actor: 'admin'
+  });
+  assert.equal(forceAuto.ok, true);
 });

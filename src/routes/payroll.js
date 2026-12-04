@@ -20,7 +20,7 @@ import { getByLegacyId, idVariants } from '../utils/legacyId.js';
 import { hydrateLegacyId } from '../utils/legacySeedIdentity.js';
 import { buildMonthlyTimesheet } from '../services/attendanceService.js';
 import { assertValid, isValidDate, isValidNumber } from '../utils/validation.js';
-import { canFeedbackPayslip, formatBankTransferCsv } from '../services/essHelpers.js';
+import { canFeedbackPayslip, formatBankTransferCsv, validateProofDataUrl } from '../services/essHelpers.js';
 import {
   DEFAULT_LEGAL_SETTINGS_2026,
   REGION_MIN_WAGE_2026,
@@ -28,6 +28,7 @@ import {
   computeCalendarStandardWorkDays,
   normalizePayrollSettings,
   calculatePayrollItem,
+  validateAndBuildAdjustmentLogs,
   nonNegative,
   positive,
   roundMoney
@@ -69,7 +70,8 @@ const SNAPSHOT_FIELDS = [
   'pit_mode', 'taxable_income', 'personal_income_tax',
   'advance_deduction', 'late_penalty', 'other_deduction',
   'total_deduction', 'net_salary', 'negative_net_deficit',
-  'tax_dependents', 'manual_deductions', 'manual_deduction_fields', 'note'
+  'tax_dependents', 'manual_deductions', 'manual_deduction_fields',
+  'adjustment_logs', 'adjustment_reasons', 'note'
 ];
 
 function isSuperAdminRequest(req) {
@@ -187,6 +189,8 @@ function formatItemForClient(item, employee = null, canViewSensitive = false) {
     employee_route_id: employee?._id?.toString?.() || cleanItem.employee_object_id || (employee?.id != null ? String(employee.id) : null),
     manage_id: item._id?.toString?.(),
     has_previous_snapshot: Boolean(previous_snapshot && Object.keys(previous_snapshot).length > 0),
+    adjustment_logs: Array.isArray(cleanItem.adjustment_logs) ? cleanItem.adjustment_logs : [],
+    adjustment_reasons: cleanItem.adjustment_reasons && typeof cleanItem.adjustment_reasons === 'object' ? cleanItem.adjustment_reasons : {},
     position_name: employee?.position_name || null,
     department_name: employee?.department_name || null,
     branch_name: employee?.branch_name || null,
@@ -854,6 +858,22 @@ router.put('/periods/:periodId/items/:itemId', can('payroll.manage'), async (req
       k => Object.prototype.hasOwnProperty.call(req.body, k) && roundMoney(req.body[k]) !== roundMoney(item[k])
     );
     const forceAuto = Boolean(req.body.force_auto);
+    const proofCheck = validateProofDataUrl(req.body?.proof_data_url);
+    if (!proofCheck.valid) {
+      return res.status(400).json({ message: proofCheck.message });
+    }
+    const adjustmentCheck = validateAndBuildAdjustmentLogs({
+      beforeItem: item,
+      afterPatch: patch,
+      body: req.body,
+      actor: actorLabel(req),
+      proofDataUrl: proofCheck.value,
+      proofFileName: req.body?.proof_file_name
+    });
+    if (!adjustmentCheck.ok) {
+      return res.status(adjustmentCheck.status || 400).json({ message: adjustmentCheck.message });
+    }
+
     if (changedStatutoryFields.length > 0 && !forceAuto) {
       patch.manual_deductions = true;
     }
@@ -878,6 +898,8 @@ router.put('/periods/:periodId/items/:itemId', can('payroll.manage'), async (req
       overtime_hours: nonNegative(patch.overtime_hours),
       note: patch.note ?? null,
       manual_deduction_fields: manualDeductionFields,
+      adjustment_logs: adjustmentCheck.adjustmentLogs,
+      adjustment_reasons: adjustmentCheck.adjustmentReasons,
       previous_snapshot: previousSnapshot,
       updated_at: new Date()
     };
@@ -885,9 +907,16 @@ router.put('/periods/:periodId/items/:itemId', can('payroll.manage'), async (req
     await PayrollItems.updateOne({ _id: item._id }, { $set: updateDoc });
     await recomputePeriodTotals(period.id);
 
-    const reason = String(req.body?.reason || 'Chỉnh sửa dòng lương').trim().slice(0, 500);
+    const reason = adjustmentCheck.reason;
     const oldValues = {};
-    const newValues = { payroll_period_id: Number(period.id), reason };
+    const newValues = {
+      payroll_period_id: Number(period.id),
+      reason,
+      adjustment_entries: adjustmentCheck.entries.map(({ proof_data_url, ...entry }) => ({
+        ...entry,
+        has_proof: Boolean(proof_data_url)
+      }))
+    };
     for (const k of [
       ...numericFields, 'note', 'gross_salary', 'total_deduction', 'net_salary', 'manual_deductions'
     ]) {
