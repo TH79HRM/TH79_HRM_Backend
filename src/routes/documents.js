@@ -127,7 +127,7 @@ router.post('/upload', can('document.upload'), upload.single('file'), async (req
       recordType: 'employee_document_file',
       recordId: id,
       employeeId,
-      description: `Tải hồ sơ nhân viên (${stored.provider === 'cloudinary' ? 'Cloudinary' : 'MongoDB'}): ${req.file.originalname}`
+      description: `Tải hồ sơ nhân viên: ${req.file.originalname}`
     });
 
     return res.status(201).json({
@@ -136,7 +136,7 @@ router.post('/upload', can('document.upload'), upload.single('file'), async (req
       employeeDocumentId: Number(doc.id),
       storageProvider: stored.provider,
       protected: true,
-      message: stored.provider === 'cloudinary' ? 'Tải hồ sơ lên Cloudinary thành công.' : 'Đã tải hồ sơ lên MongoDB Atlas thành công.'
+      message: 'Tải hồ sơ lên thành công.'
     });
   } catch (error) { next(error); }
 });

@@ -124,7 +124,7 @@ router.post('/:id/files', can('contract.upload'), upload.single('file'), async (
       created_at: new Date()
     });
 
-    await audit(req, { module: 'contracts', action: 'upload', recordType: 'contract_file', recordId: id, employeeId: contract.employee_id, description: `Tải file hợp đồng (${stored.provider === 'cloudinary' ? 'Cloudinary' : 'MongoDB'}): ${req.file.originalname}` });
+    await audit(req, { module: 'contracts', action: 'upload', recordType: 'contract_file', recordId: id, employeeId: contract.employee_id, description: `Tải file hợp đồng: ${req.file.originalname}` });
     return res.status(201).json({ id, storageProvider: stored.provider, protected: true });
   } catch (error) { next(error); }
 });

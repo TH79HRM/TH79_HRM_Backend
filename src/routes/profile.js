@@ -82,7 +82,7 @@ router.post('/avatar', upload.single('avatar'), async (req, res, next) => {
       action: 'update',
       recordType: 'user_avatar',
       recordId: user.id ?? String(user._id),
-      description: `Cập nhật ảnh đại diện tài khoản (${stored.provider === 'cloudinary' ? 'Cloudinary' : 'MongoDB'})`
+      description: 'Cập nhật ảnh đại diện tài khoản'
     });
 
     return res.json({
