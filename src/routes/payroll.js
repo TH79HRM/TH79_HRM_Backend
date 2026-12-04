@@ -805,7 +805,7 @@ router.put('/periods/:periodId/items/:itemId', can('payroll.manage'), async (req
     const numericFields = [
       'actual_work_days', 'overtime_hours', 'overtime_pay', 'bonus', 'allowance_total', 'other_income',
       'social_insurance_employee', 'health_insurance_employee', 'unemployment_insurance_employee',
-      'personal_income_tax', 'advance_deduction', 'late_penalty', 'other_deduction', 'tax_dependents'
+      'personal_income_tax', 'advance_deduction', 'other_deduction', 'tax_dependents'
     ];
     for (const k of numericFields) {
       if (!Object.prototype.hasOwnProperty.call(req.body, k)) continue;
@@ -1312,7 +1312,6 @@ async function syncEmployeesToPeriod(period, { refreshExisting = false, settings
       other_income: 0,
       ...salarySnapshot,
       advance_deduction: 0,
-      late_penalty: 0,
       other_deduction: 0,
       manual_deductions: false,
       manual_deduction_fields: [],

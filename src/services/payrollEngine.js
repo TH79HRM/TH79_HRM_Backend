@@ -358,10 +358,9 @@ export function calculatePayrollItem(item = {}, employee = null, settings = null
   }
 
   const advanceDeduction = nonNegative(item.advance_deduction);
-  const latePenalty = nonNegative(item.late_penalty);
   const otherDeduction = nonNegative(item.other_deduction);
   const totalDeduction = roundMoney(
-    bhxh + bhyt + bhtn + pit + advanceDeduction + latePenalty + otherDeduction
+    bhxh + bhyt + bhtn + pit + advanceDeduction + otherDeduction
   );
   const netSalary = Math.max(0, roundMoney(grossSalary - totalDeduction));
   const negativeNetDeficit = Math.max(0, roundMoney(totalDeduction - grossSalary));
@@ -394,7 +393,6 @@ export function calculatePayrollItem(item = {}, employee = null, settings = null
     taxable_income: taxableIncome,
     personal_income_tax: pit,
     advance_deduction: advanceDeduction,
-    late_penalty: latePenalty,
     other_deduction: otherDeduction,
     total_deduction: totalDeduction,
     net_salary: netSalary,

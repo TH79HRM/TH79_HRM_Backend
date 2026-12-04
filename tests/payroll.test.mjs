@@ -327,7 +327,7 @@ test('Calendar standard work days (Mon-Fri = 1.0, Sat = 0.5, Sun = 0)', () => {
   assert.equal(computeCalendarStandardWorkDays(12, 2026), 25);
 });
 
-test('Negative net salary clamped to 0 with negative_net_deficit + advance_deduction & late_penalty', () => {
+test('Negative net salary clamped to 0 with negative_net_deficit & late_penalty is not deducted from payroll', () => {
   const emp = { employment_status: 'active', social_insurance_status: 'external_company' };
   const res = calculatePayrollItem(
     {
@@ -342,13 +342,31 @@ test('Negative net salary clamped to 0 with negative_net_deficit + advance_deduc
     DEFAULT_LEGAL_SETTINGS_2026,
     { month: 5, year: 2026 }
   );
-  // Gross = 5,000,000; Total deduction = 6,500,000 -> Net clamped to 0, deficit = 1,500,000
+  // Gross = 5,000,000; Total deduction = 4,000,000 + 2,000,000 = 6,000,000 (late_penalty ignored) -> Net = 0, deficit = 1,000,000
   assert.equal(res.gross_salary, 5_000_000);
   assert.equal(res.advance_deduction, 4_000_000);
-  assert.equal(res.late_penalty, 500_000);
-  assert.equal(res.total_deduction, 6_500_000);
+  assert.equal(res.late_penalty, undefined);
+  assert.equal(res.total_deduction, 6_000_000);
   assert.equal(res.net_salary, 0);
-  assert.equal(res.negative_net_deficit, 1_500_000);
+  assert.equal(res.negative_net_deficit, 1_000_000);
+
+  // Also verify net_salary = gross - insurance - pit - other remaining deductions (no late_penalty)
+  const resPositive = calculatePayrollItem(
+    {
+      standard_work_days: 26,
+      actual_work_days: 26,
+      base_salary: 10_000_000,
+      advance_deduction: 1_000_000,
+      late_penalty: 300_000,
+      other_deduction: 500_000
+    },
+    emp,
+    DEFAULT_LEGAL_SETTINGS_2026,
+    { month: 5, year: 2026 }
+  );
+  assert.equal(resPositive.gross_salary, 10_000_000);
+  assert.equal(resPositive.total_deduction, 1_500_000);
+  assert.equal(resPositive.net_salary, 8_500_000);
 });
 
 test('Manual deduction preservation when manual_deductions=true vs forceAuto=true', () => {
