@@ -18,6 +18,7 @@ import { isRoleEnabled, roleLabel, roleLookupFilter } from '../utils/roleIdentit
 import { ensureOrganizationIds } from '../services/organizationService.js';
 import { invalidateLookupCache } from '../services/lookupCache.js';
 import { assertValid, isValidEmail, isValidNumber } from '../utils/validation.js';
+import { generateInitialPassword, resolveAccountTypeLabel } from '../utils/userAccountHelpers.js';
 
 const router = Router();
 const userImportUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
@@ -314,18 +315,22 @@ router.get('/users', can('user.view'), async (req, res, next) => {
     const rm = new Map(roles.map(x => [Number(x.id), x]));
     const em = new Map(employees.map(x => [Number(x.id), x]));
     res.json({
-      items: users.map(({ password_hash, password, passwordHash, auth_version, ...u }) => ({
-        ...u,
-        _id: u._id ? String(u._id) : u._id,
-        // Use Mongo _id for management actions so duplicate/migrated legacy ids
-        // can never make the wrong account get edited.
-        manage_id: u._id ? String(u._id) : u.id,
-        employee_name: em.get(Number(u.employee_id))?.full_name || null,
-        roles: links
+      items: users.map(({ password_hash, password, passwordHash, auth_version, ...u }) => {
+        const assignedRoles = links
           .filter(l => String(l.user_id) === String(u.id))
           .map(l => rm.get(Number(l.role_id)))
-          .filter(Boolean)
-      }))
+          .filter(Boolean);
+        return {
+          ...u,
+          _id: u._id ? String(u._id) : u._id,
+          // Use Mongo _id for management actions so duplicate/migrated legacy ids
+          // can never make the wrong account get edited.
+          manage_id: u._id ? String(u._id) : u.id,
+          employee_name: em.get(Number(u.employee_id))?.full_name || null,
+          roles: assignedRoles,
+          account_type: resolveAccountTypeLabel(u, assignedRoles)
+        };
+      })
     });
   } catch (error) { next(error); }
 });
@@ -477,6 +482,7 @@ router.post('/users/import/confirm', can('user.manage'), async (req, res, next) 
       created: createdUsers.map((user, index) => ({
         username: user.username,
         employee_id: user.employee_id,
+        account_type: 'Nhân viên',
         temporary_password: credentials[index].temporaryPassword
       }))
     });
@@ -487,13 +493,14 @@ router.post('/users', can('user.manage'), async (req, res, next) => {
   try {
     const username = String(req.body.username || '').trim();
     const email = String(req.body.email || '').trim() || null;
-    await validateUserPayload({ ...req.body, username, email }, { requirePassword: true });
+    await validateUserPayload({ ...req.body, username, email }, { requirePassword: false });
     await assertUniqueUserFields({ username, email });
     await assertUniqueEmployeeLink(req.body.employee_id);
 
     const id = await nextId('users');
-    const password = String(req.body.password || '').trim();
-    const hash = await bcrypt.hash(password, 10);
+    const providedPassword = String(req.body.password || '').trim();
+    const initialPassword = providedPassword || generateInitialPassword(12);
+    const hash = await bcrypt.hash(initialPassword, 12);
     const row = {
       id,
       employee_id: req.body.employee_id ? Number(req.body.employee_id) : null,
@@ -509,11 +516,23 @@ router.post('/users', can('user.manage'), async (req, res, next) => {
       updated_at: new Date()
     };
     await Users.create(row);
-    if (req.body.role_ids?.length) {
-      await UserRoles.insertMany(req.body.role_ids.map(r => ({ user_id: id, role_id: Number(r) })));
+    const roleIds = Array.isArray(req.body.role_ids) ? req.body.role_ids.map(Number).filter(Number.isFinite) : [];
+    let assignedRoles = [];
+    if (roleIds.length) {
+      await UserRoles.insertMany(roleIds.map(r => ({ user_id: id, role_id: r })));
+      assignedRoles = hydrateLegacyIds('roles', await Roles.find(roleLookupFilter(roleIds)).lean());
     }
-    await audit(req, { module: 'users', action: 'create', recordType: 'user', recordId: id, description: `Tạo tài khoản đăng nhập: ${username}`, newValues: { ...row, password_hash: '***' } });
-    res.status(201).json({ id });
+    const accountType = resolveAccountTypeLabel(row, assignedRoles);
+    await audit(req, { module: 'users', action: 'create', recordType: 'user', recordId: id, description: `Tạo tài khoản đăng nhập (${accountType}): ${username}`, newValues: { ...row, password_hash: '***', account_type: accountType } });
+    res.status(201).json({
+      id,
+      username,
+      employee_id: row.employee_id,
+      is_super_admin: row.is_super_admin,
+      account_type: accountType,
+      must_change_password: true,
+      temporary_password: initialPassword
+    });
   } catch (error) { next(error); }
 });
 
@@ -638,7 +657,12 @@ router.post('/users/:id/reset-password', can('user.manage'), async (req, res, ne
       oldValues: { username: target.username },
       newValues: { username: target.username, must_change_password: true, active_sessions_revoked: true }
     });
-    res.json({ username: target.username, temporary_password: temporaryPassword });
+    res.json({
+      username: target.username,
+      employee_id: target.employee_id || null,
+      account_type: Number(target.is_super_admin) === 1 ? 'Super Admin' : 'Nhân viên',
+      temporary_password: temporaryPassword
+    });
   } catch (error) { next(error); }
 });
 
