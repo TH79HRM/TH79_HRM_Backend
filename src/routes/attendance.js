@@ -21,15 +21,18 @@ import { assertValid, isValidDate, isValidNumber, isValidTime } from '../utils/v
 import { hydrateLegacyIds } from '../utils/legacySeedIdentity.js';
 import { canReviewAdjustment } from '../services/essHelpers.js';
 import {
+  DEFAULT_STANDARD_WORK_DAYS,
   buildBadgeCode,
   buildMonthlyTimesheet,
   buildQrPayload,
+  computeCalendarStandardWorkDays,
   computePunchMetrics,
   enrollEmployeeBiometric,
   ensureAttendanceDefaults,
   ensureYearHolidays,
   getActiveEmployeesEnriched,
   getBiometricMap,
+  getConfiguredStandardWorkDays,
   getEmployeeLeaveBalance,
   isAttendanceMonthLocked,
   recordAttendancePunch,
@@ -810,7 +813,9 @@ router.get('/timesheet/export', can('attendance.view'), async (req, res, next) =
         'Tổng phút muộn': r.late_minutes_total,
         'Giờ làm việc': r.worked_hours,
         'Giờ tăng ca (OT)': r.overtime_hours,
-        'Tổng công tính lương': r.payable_work_days
+        'Tổng công tính lương': r.payable_work_days,
+        'Công chuẩn cấu hình': sheet.standardWorkDays,
+        'Công lịch thực tế': sheet.calendarWorkDays
       };
       for (let d = 1; d <= sheet.daysInMonth; d++) {
         const cell = r.days[d];
@@ -850,6 +855,9 @@ router.get('/my', async (req, res, next) => {
       buildMonthlyTimesheet({ month, year, employeeId: empId })
     ]);
 
+    const fallbackStd = ts?.standardWorkDays ?? (await getConfiguredStandardWorkDays({ month, year })).standardWorkDays;
+    const calWorkDays = ts?.calendarWorkDays ?? computeCalendarStandardWorkDays(month, year);
+
     res.json({
       today: vn.dateStr,
       month,
@@ -859,7 +867,10 @@ router.get('/my', async (req, res, next) => {
       records,
       timesheet: ts?.items?.[0] || null,
       daysInMonth: ts?.daysInMonth || new Date(year, month, 0).getDate(),
-      standardWorkDays: ts?.standardWorkDays || 26,
+      standardWorkDays: fallbackStd || DEFAULT_STANDARD_WORK_DAYS,
+      calendarWorkDays: calWorkDays,
+      differsFromCalendar: Boolean(ts?.differsFromCalendar),
+      standardWorkDaysDiff: ts?.standardWorkDaysDiff ?? Math.round((fallbackStd - calWorkDays) * 100) / 100,
       biometric: biometric ? {
         ...biometric,
         badge_code: biometric.badge_code || buildBadgeCode(employee),

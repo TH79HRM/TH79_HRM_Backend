@@ -23,9 +23,12 @@ import { assertValid, isValidDate, isValidNumber } from '../utils/validation.js'
 import { canFeedbackPayslip, formatBankTransferCsv, validateProofDataUrl } from '../services/essHelpers.js';
 import {
   DEFAULT_LEGAL_SETTINGS_2026,
+  DEFAULT_STANDARD_WORK_DAYS,
   REGION_MIN_WAGE_2026,
   resolveStatutoryCaps,
+  resolveStandardWorkDays,
   computeCalendarStandardWorkDays,
+  compareStandardWorkDaysImpact,
   normalizePayrollSettings,
   calculatePayrollItem,
   validateAndBuildAdjustmentLogs,
@@ -120,7 +123,7 @@ function summarizePeriodItems(items = []) {
   };
 }
 
-function formatPeriodSummary(period, summary = null) {
+function formatPeriodSummary(period, summary = null, settings = null) {
   const stats = Array.isArray(summary)
     ? summarizePeriodItems(summary)
     : summary || {
@@ -129,9 +132,19 @@ function formatPeriodSummary(period, summary = null) {
         total_deduction: roundMoney(nonNegative(period.total_deduction)),
         total_net: roundMoney(nonNegative(period.total_net))
       };
+  const stdInfo = resolveStandardWorkDays({
+    settings: settings || period.settings_snapshot || null,
+    period,
+    month: period.salary_month,
+    year: period.salary_year
+  });
   return {
     ...period,
     ...stats,
+    standard_work_days: stdInfo.standardWorkDays,
+    calendar_work_days: stdInfo.calendarWorkDays,
+    differs_from_calendar: stdInfo.differsFromCalendar,
+    standard_work_days_diff: stdInfo.difference,
     salary_code: normalizePeriodCode(period),
     salary_name:
       period.salary_name ||
@@ -267,6 +280,7 @@ router.put('/settings', can('payroll.manage'), async (req, res, next) => {
       version: row.version,
       effective_from: row.effective_from,
       effective_year: row.effective_year,
+      standard_work_days: row.standard_work_days,
       region: row.region,
       si_floor: row.si_floor,
       si_bhxh_bhyt_cap: row.si_bhxh_bhyt_cap,
@@ -320,7 +334,8 @@ router.post('/periods', can('payroll.manage'), async (req, res, next) => {
     assertValid(isValidNumber(month, { min: 1, max: 12, integer: true }), 'Tháng kỳ lương phải là số nguyên từ 1 đến 12.');
     assertValid(isValidNumber(year, { min: 2000, max: 2200, integer: true }), 'Năm kỳ lương phải là số nguyên từ 2000 đến 2200.');
 
-    const defaultStandard = computeCalendarStandardWorkDays(month, year);
+    const periodSettings = await getSettings({ month, year });
+    const defaultStandard = positive(periodSettings.standard_work_days, DEFAULT_STANDARD_WORK_DAYS);
     const hasCustomStandard =
       req.body.standard_work_days !== undefined &&
       req.body.standard_work_days !== null &&
@@ -345,7 +360,6 @@ router.post('/periods', can('payroll.manage'), async (req, res, next) => {
     const existed = await PayrollPeriods.findOne({ salary_month: month, salary_year: year });
     if (existed) return res.status(409).json({ message: `Đã tồn tại kỳ lương ${month}/${year}.` });
 
-    const periodSettings = await getSettings({ month, year });
     const settingsSnapshot = buildSettingsSnapshot(periodSettings);
     const id = await nextId('payroll_periods');
     const now = new Date();
@@ -435,9 +449,48 @@ router.get('/periods/:id', can('payroll.view'), async (req, res, next) => {
     const employeeMap = new Map(employees.map(emp => [Number(emp.id), emp]));
 
     res.json({
-      period: formatPeriodSummary(period, items),
+      period: formatPeriodSummary(period, items, settings),
       items: items.map(x => formatItemForClient(x, employeeMap.get(Number(x.employee_id)) || null, canViewSensitive)),
       settings
+    });
+  } catch (error) { next(error); }
+});
+
+router.get('/periods/:id/standard-days-comparison', can('payroll.view'), async (req, res, next) => {
+  try {
+    const period = await findPeriod(req.params.id);
+    if (!period) return res.status(404).json({ message: 'Không tìm thấy kỳ lương.' });
+    const [items, settings] = await Promise.all([
+      PayrollItems.find({ payroll_period_id: { $in: idVariants(period.id) } }).sort({ id: 1 }).lean(),
+      resolvePeriodSettings(period)
+    ]);
+    const empIds = [...new Set(items.map(x => Number(x.employee_id)).filter(Number.isFinite))];
+    const employees = await employeesByIds(empIds, { includeDeleted: true });
+    const empMap = new Map(employees.map(emp => [Number(emp.id), emp]));
+    const enriched = items.map(item => ({
+      ...item,
+      employee: empMap.get(Number(item.employee_id)) || null
+    }));
+    const calendarDays = computeCalendarStandardWorkDays(period.salary_month, period.salary_year);
+    const beforeStd = req.query.before !== undefined ? Number(req.query.before) : calendarDays;
+    const afterStd = req.query.after !== undefined ? Number(req.query.after) : (Number(period.standard_work_days) || settings.standard_work_days || DEFAULT_STANDARD_WORK_DAYS);
+    const onlyTest = String(req.query.only_test || '').toLowerCase() === 'true';
+    const comparison = compareStandardWorkDaysImpact(enriched, {
+      beforeStandardDays: beforeStd,
+      afterStandardDays: afterStd,
+      settings,
+      month: period.salary_month,
+      year: period.salary_year
+    }).filter(row => !onlyTest || /^TEST_/i.test(String(row.employee_code || '')) || /^TEST_/i.test(String(row.employee_name || '')));
+    res.json({
+      dry_run: true,
+      period_id: period.id,
+      month: period.salary_month,
+      year: period.salary_year,
+      before_standard_work_days: beforeStd,
+      after_standard_work_days: afterStd,
+      calendar_work_days: calendarDays,
+      items: comparison
     });
   } catch (error) { next(error); }
 });
@@ -682,7 +735,7 @@ router.post('/periods/:id/sync-attendance', can('payroll.manage'), async (req, r
       const ts = sheetByEmp.get(Number(item.employee_id));
       if (!ts) continue;
       const employee = em.get(Number(item.employee_id)) || null;
-      const standard = positive(item.standard_work_days, period.standard_work_days || computeCalendarStandardWorkDays(period.salary_month, period.salary_year));
+      const standard = positive(item.standard_work_days, period.standard_work_days || settings.standard_work_days || DEFAULT_STANDARD_WORK_DAYS);
       const applied = nonNegative(item.applied_salary) || nonNegative(item.base_salary);
       const hourlyRate = applied > 0 ? applied / (standard * 8) : 0;
       const otHours = nonNegative(ts.overtime_hours);
@@ -821,7 +874,7 @@ router.put('/periods/:periodId/items/:itemId', can('payroll.manage'), async (req
       patch[k] = Number(req.body[k]);
     }
     if (Object.prototype.hasOwnProperty.call(req.body, 'actual_work_days')) {
-      const std = Number(item.standard_work_days || period.standard_work_days || computeCalendarStandardWorkDays(period.salary_month, period.salary_year));
+      const std = Number(item.standard_work_days || period.standard_work_days || settings.standard_work_days || DEFAULT_STANDARD_WORK_DAYS);
       assertValid(Number(req.body.actual_work_days) <= std * 2, 'Ngày công không được vượt quá 2 lần công chuẩn.');
       assertValid(
         Math.abs(Number(req.body.actual_work_days) * 100 - Math.round(Number(req.body.actual_work_days) * 100)) < 1e-6,
@@ -1270,7 +1323,7 @@ async function syncEmployeesToPeriod(period, { refreshExisting = false, settings
 
   const periodStandard = positive(
     period.standard_work_days,
-    computeCalendarStandardWorkDays(period.salary_month, period.salary_year)
+    resolvedSettings?.standard_work_days || DEFAULT_STANDARD_WORK_DAYS
   );
   const now = new Date();
   const toInsert = [];
@@ -1442,6 +1495,10 @@ function validateSettingsInput(body = {}) {
   }
   if (body.effective_year !== undefined) {
     assertValid(isValidNumber(body.effective_year, { min: 2000, max: 2200, integer: true }), 'Năm hiệu lực phải là số nguyên từ 2000 đến 2200.');
+  }
+  if (body.standard_work_days !== undefined && body.standard_work_days !== null && body.standard_work_days !== '') {
+    assertValid(isValidNumber(body.standard_work_days, { min: 1, max: 31 }), 'Công chuẩn mặc định phải từ 1 đến 31 ngày.');
+    assertValid(Math.abs(Number(body.standard_work_days) * 2 - Math.round(Number(body.standard_work_days) * 2)) < 1e-6, 'Công chuẩn mặc định phải theo bước 0,5 ngày.');
   }
   if (body.effective_from !== undefined) {
     assertValid(isValidDate(body.effective_from), 'Ngày hiệu lực không hợp lệ.');

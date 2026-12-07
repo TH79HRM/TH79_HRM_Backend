@@ -12,6 +12,8 @@
  *   personal deduction 15.5M, dependent deduction 6.2M, 5-bracket schedule (5/10/20/30/35%).
  */
 
+export const DEFAULT_STANDARD_WORK_DAYS = 26;
+
 export const REGION_MIN_WAGE_2026 = Object.freeze({
   1: 5_310_000,
   2: 4_730_000,
@@ -35,6 +37,7 @@ export const DEFAULT_LEGAL_SETTINGS_2026 = Object.freeze({
   version: 'LEGAL-2026-v1',
   effective_year: 2026,
   effective_from: '2026-01-01',
+  standard_work_days: DEFAULT_STANDARD_WORK_DAYS,
   region: 1,
   si_floor: REGION_MIN_WAGE_2026[1],
   si_bhxh_bhyt_cap: BHXH_BHYT_CAP_H1_2026,
@@ -132,12 +135,48 @@ function sanitizeBrackets(input) {
   }));
 }
 
+function sanitizeStandardWorkDays(value, fallback = DEFAULT_STANDARD_WORK_DAYS) {
+  const n = Number(value);
+  if (Number.isFinite(n) && n >= 1 && n <= 31 && Math.abs(n * 2 - Math.round(n * 2)) < 1e-6) {
+    return n;
+  }
+  return fallback;
+}
+
+/**
+ * Resolve configured standard monthly working days vs calendar working days (Mon-Fri = 1, Sat = 0.5).
+ * Single source of truth used across /payroll, /attendance, /me, and reports.
+ */
+export function resolveStandardWorkDays({ settings = null, period = null, month = null, year = null } = {}) {
+  const configuredFromSettings = sanitizeStandardWorkDays(settings?.standard_work_days, DEFAULT_STANDARD_WORK_DAYS);
+  const configuredStandardWorkDays = hasValue(period?.standard_work_days)
+    ? sanitizeStandardWorkDays(period.standard_work_days, configuredFromSettings)
+    : configuredFromSettings;
+  const m = Number(month);
+  const y = Number(year);
+  const hasMonthYear = Number.isInteger(m) && m >= 1 && m <= 12 && Number.isInteger(y) && y >= 1900 && y <= 2200;
+  const calendarWorkDays = hasMonthYear ? computeCalendarStandardWorkDays(m, y) : null;
+  const diff = calendarWorkDays !== null
+    ? Math.round((configuredStandardWorkDays - calendarWorkDays) * 100) / 100
+    : 0;
+  return {
+    standardWorkDays: configuredStandardWorkDays,
+    configuredStandardWorkDays,
+    calendarWorkDays,
+    differsFromCalendar: calendarWorkDays !== null && Math.abs(diff) > 1e-6,
+    difference: diff
+  };
+}
+
 /**
  * Normalize payroll legal settings with defaults and month/year statutory cap resolution.
  */
 export function normalizePayrollSettings(raw = {}, { month, year } = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const base = DEFAULT_LEGAL_SETTINGS_2026;
+  const standardWorkDays = hasValue(src.standard_work_days)
+    ? sanitizeStandardWorkDays(src.standard_work_days, DEFAULT_STANDARD_WORK_DAYS)
+    : DEFAULT_STANDARD_WORK_DAYS;
   const region = normalizeRegion(hasValue(src.region) ? src.region : base.region);
   const effectiveYear = Number(src.effective_year || year || base.effective_year || 2026);
   const hasPeriod = Number.isFinite(Number(month)) && Number.isFinite(Number(year));
@@ -169,6 +208,7 @@ export function normalizePayrollSettings(raw = {}, { month, year } = {}) {
     version: String(src.version || base.version).trim().slice(0, 60) || base.version,
     effective_year: effectiveYear,
     effective_from: effectiveFrom,
+    standard_work_days: standardWorkDays,
     region,
     si_floor: siFloor,
     si_bhxh_bhyt_cap: siBhxhBhytCap,
@@ -231,11 +271,7 @@ export function calculatePayrollItem(item = {}, employee = null, settings = null
   const { forceAuto = false, month, year } = options || {};
   const cfg = normalizePayrollSettings(settings || {}, { month, year });
 
-  const calendarStandard =
-    Number.isFinite(Number(month)) && Number.isFinite(Number(year))
-      ? computeCalendarStandardWorkDays(month, year)
-      : 26;
-  const standard = positive(item.standard_work_days) || calendarStandard;
+  const standard = positive(item.standard_work_days) || cfg.standard_work_days || DEFAULT_STANDARD_WORK_DAYS;
   const rawActual = nonNegative(item.actual_work_days);
   const actual = Math.min(rawActual, standard * 2);
 
@@ -523,4 +559,38 @@ export function validateAndBuildAdjustmentLogs({
     adjustmentReasons: existingReasons,
     reason: entries[0]?.reason || sharedReason
   };
+}
+
+/**
+ * Dry-run comparison helper for verifying standard_work_days changes (e.g. 25 vs 26)
+ * without altering payroll formulas or mutating stored records.
+ */
+export function compareStandardWorkDaysImpact(
+  items = [],
+  { beforeStandardDays, afterStandardDays = DEFAULT_STANDARD_WORK_DAYS, settings = null, month, year } = {}
+) {
+  const afterStd = sanitizeStandardWorkDays(afterStandardDays, DEFAULT_STANDARD_WORK_DAYS);
+  const calendarStd = Number.isFinite(Number(month)) && Number.isFinite(Number(year))
+    ? computeCalendarStandardWorkDays(month, year)
+    : afterStd;
+  return (Array.isArray(items) ? items : []).map(item => {
+    const beforeStd = sanitizeStandardWorkDays(beforeStandardDays ?? item?.standard_work_days, calendarStd);
+    const emp = item?.employee || null;
+    const beforeCalc = calculatePayrollItem({ ...item, standard_work_days: beforeStd }, emp, settings, { month, year });
+    const afterCalc = calculatePayrollItem({ ...item, standard_work_days: afterStd }, emp, settings, { month, year });
+    return {
+      employee_id: item?.employee_id ?? null,
+      employee_code: item?.employee_code || emp?.employee_code || null,
+      employee_name: item?.employee_name || emp?.full_name || null,
+      actual_work_days: afterCalc.actual_work_days,
+      before_standard_work_days: beforeStd,
+      after_standard_work_days: afterStd,
+      before_gross: beforeCalc.gross_salary,
+      after_gross: afterCalc.gross_salary,
+      before_net: beforeCalc.net_salary,
+      after_net: afterCalc.net_salary,
+      diff_gross: afterCalc.gross_salary - beforeCalc.gross_salary,
+      diff_net: afterCalc.net_salary - beforeCalc.net_salary
+    };
+  });
 }

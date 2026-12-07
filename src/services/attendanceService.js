@@ -6,9 +6,16 @@ import {
   LeaveRequests,
   LeaveTypes,
   PayrollPeriods,
+  PayrollSettings,
   PublicHolidays,
   WorkShifts
 } from '../models/raw.js';
+import {
+  DEFAULT_STANDARD_WORK_DAYS,
+  computeCalendarStandardWorkDays,
+  normalizePayrollSettings,
+  resolveStandardWorkDays
+} from './payrollEngine.js';
 import { enrichEmployees, employeeById } from './employeeService.js';
 import { nextId } from '../utils/id.js';
 import { idVariants } from '../utils/legacyId.js';
@@ -32,17 +39,26 @@ import {
 export {
   DEFAULT_LEAVE_TYPES,
   DEFAULT_SHIFTS,
+  DEFAULT_STANDARD_WORK_DAYS,
   LOCKED_PAYROLL_STATUSES,
   LUNAR_HOLIDAYS_BY_YEAR,
   STATUTORY_PAID_LEAVE_CODES,
   buildDefaultHolidaysForYear,
+  computeCalendarStandardWorkDays,
   computeLeavePricing,
   computeNightHours,
   computeNightOtWeight,
   computePunchMetrics,
+  resolveStandardWorkDays,
   timeToMinutes,
   vnNowParts
 };
+
+export async function getConfiguredStandardWorkDays({ month = null, year = null, period = null } = {}) {
+  const settingsRow = await PayrollSettings.findOne({ company_id: 1 }).lean();
+  const settings = normalizePayrollSettings(settingsRow || {}, { month, year });
+  return resolveStandardWorkDays({ settings, period, month, year });
+}
 
 export async function isAttendanceMonthLocked(month, year) {
   const m = Number(month);
@@ -634,13 +650,9 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
   const holidayMap = new Map(holidays.map(h => [h.holiday_date, h]));
   const todayStr = vnNowParts().dateStr;
 
-  // Count working days: Mon-Fri = 1, Saturday = 0.5 (half-day company policy), Sunday = 0
-  let standardWorkDays = 0;
-  for (let d = 1; d <= daysInMonth; d++) {
-    const dow = new Date(y, m - 1, d).getDay();
-    if (dow === 6) standardWorkDays += 0.5;
-    else if (dow !== 0) standardWorkDays += 1;
-  }
+  const stdInfo = await getConfiguredStandardWorkDays({ month: m, year: y });
+  const standardWorkDays = stdInfo.standardWorkDays;
+  const calendarWorkDays = stdInfo.calendarWorkDays;
 
   const rows = employees.map(emp => {
     const empId = Number(emp.id);
@@ -869,7 +881,17 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
     };
   });
 
-  return { month: m, year: y, daysInMonth, standardWorkDays, items: rows };
+  return {
+    month: m,
+    year: y,
+    daysInMonth,
+    standardWorkDays,
+    calendarWorkDays,
+    differsFromCalendar: stdInfo.differsFromCalendar,
+    standardWorkDaysDiff: stdInfo.difference,
+    standardWorkDaysSource: 'payroll_settings',
+    items: rows
+  };
 }
 
 export async function countWorkingLeaveDays(startDateStr, endDateStr) {
