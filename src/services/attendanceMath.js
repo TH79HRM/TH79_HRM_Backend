@@ -307,7 +307,7 @@ export function computeLeavePricing({ kind, leaveType, employee, totalDays = 0, 
 
   const days = Math.max(0, Math.round((Number(totalDays) || 0) * 100) / 100);
   const code = String(leaveType?.leave_code || '').toUpperCase();
-  const baseName = leaveType?.leave_name || 'Nghỉ không phép (không lương)';
+  const baseName = leaveType?.leave_name || 'Nghỉ không phép (không hưởng lương)';
 
   if (code === 'MATERNITY') {
     return {
@@ -371,8 +371,8 @@ export function computeLeavePricing({ kind, leaveType, employee, totalDays = 0, 
       is_paid: 0,
       paid_days: 0,
       unpaid_days: days,
-      leaveName: 'Nghỉ không phép (không lương)',
-      pricing_note: 'Quỹ phép năm đã hết (0 ngày), toàn bộ số ngày nghỉ được tính là nghỉ không lương.'
+      leaveName: 'Nghỉ không phép (không hưởng lương)',
+      pricing_note: 'Quỹ phép năm đã hết (0 ngày), toàn bộ số ngày nghỉ được tính là nghỉ không hưởng lương.'
     };
   }
 

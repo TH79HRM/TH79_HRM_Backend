@@ -594,3 +594,53 @@ export function compareStandardWorkDaysImpact(
     };
   });
 }
+
+/**
+ * Compute unused annual leave payout for a resigned/terminated employee.
+ * Legal basis:
+ * - Art. 113 clause 3 Labor Code 2019
+ * - Clause 3 Art. 67 Decree 145/2020/NĐ-CP: salary base is the contract salary of
+ *   the month immediately preceding termination.
+ * Informational calculation only; does NOT alter existing salary/tax/SI formulas.
+ */
+export function computeResignationUnusedLeavePayout({
+  employee = null,
+  remainingUnusedDays = 0,
+  precedingMonthContractSalary = 0,
+  standardWorkDays = DEFAULT_STANDARD_WORK_DAYS,
+  terminationDate = null
+} = {}) {
+  const unused = Math.max(0, Math.round((Number(remainingUnusedDays) || 0) * 100) / 100);
+  const salaryBase = nonNegative(precedingMonthContractSalary);
+  const stdDays = sanitizeStandardWorkDays(standardWorkDays, DEFAULT_STANDARD_WORK_DAYS);
+  const dailyWage = stdDays > 0 ? salaryBase / stdDays : 0;
+  const payoutAmount = roundMoney(unused * dailyWage);
+
+  let precedingMonthLabel = null;
+  const rawTerm = terminationDate || employee?.termination_date || employee?.resignation_date || null;
+  if (rawTerm) {
+    const dt = new Date(rawTerm);
+    if (!Number.isNaN(dt.getTime())) {
+      const y = dt.getUTCFullYear();
+      const m = dt.getUTCMonth() + 1;
+      const prevM = m === 1 ? 12 : m - 1;
+      const prevY = m === 1 ? y - 1 : y;
+      precedingMonthLabel = `${String(prevM).padStart(2, '0')}/${prevY}`;
+    }
+  }
+
+  return {
+    employee_id: employee?.id ?? null,
+    employee_code: employee?.employee_code || null,
+    full_name: employee?.full_name || null,
+    employment_status: employee?.employment_status || null,
+    termination_date: rawTerm ? String(rawTerm).slice(0, 10) : null,
+    preceding_month: precedingMonthLabel,
+    remaining_unused_days: unused,
+    preceding_contract_salary: roundMoney(salaryBase),
+    standard_work_days: stdDays,
+    daily_wage: roundMoney(dailyWage),
+    payout_amount: payoutAmount,
+    legal_basis: 'Khoản 3 Điều 113 BLLĐ 2019 · Khoản 3 Điều 67 NĐ 145/2020/NĐ-CP'
+  };
+}

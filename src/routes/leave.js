@@ -7,10 +7,116 @@ import { audit } from '../services/auditService.js';
 import { employeeById, enrichEmployees } from '../services/employeeService.js';
 import { idVariants } from '../utils/legacyId.js';
 import { hydrateLegacyIds } from '../utils/legacySeedIdentity.js';
-import { computeLeavePricing, countWorkingLeaveDays, ensureAttendanceDefaults, ensureYearHolidays, getEmployeeLeaveBalance, syncApprovedPaidLeaveToAttendance, vnNowParts } from '../services/attendanceService.js';
+import { ensureAttendanceDefaults, ensureYearHolidays, getEmployeeLeaveBalance, syncApprovedPaidLeaveToAttendance, vnNowParts } from '../services/attendanceService.js';
+import {
+  WORK_CONDITION_PRESETS,
+  addManualLedgerAdjustment,
+  cancelLeaveRequestWithLock,
+  createLeaveRequestWithLock,
+  getEmployeeLeaveBalanceFromLedger,
+  getEmployeeLeaveLedger,
+  getLeavePolicy,
+  listYearEndReviews,
+  resolveYearEndReview,
+  reviewLeaveRequestWithLock,
+  runYearEndCarryoverEvaluation,
+  updateLeavePolicy,
+  updateLeaveRequestWithLock
+} from '../services/leavePolicyService.js';
 import { assertValid, isValidDate, isValidNumber } from '../utils/validation.js';
 
 const router = Router();
+
+function actorName(req) {
+  return req.auth?.user?.username || req.auth?.user?.full_name || req.auth?.user?.email || 'system';
+}
+
+router.get('/policy', async (req, res, next) => {
+  try {
+    const policy = await getLeavePolicy();
+    res.json({ policy, presets: WORK_CONDITION_PRESETS });
+  } catch (error) { next(error); }
+});
+
+router.put('/policy', anyPermission('attendance.manage', 'employee.update'), async (req, res, next) => {
+  try {
+    const policy = await updateLeavePolicy(req.body || {}, {
+      actor: actorName(req),
+      userId: req.auth?.user?.id || null
+    });
+    res.json({ ok: true, policy, message: 'Đã cập nhật chính sách nghỉ phép.' });
+  } catch (error) { next(error); }
+});
+
+router.get('/ledger', async (req, res, next) => {
+  try {
+    const canViewOthers = hasPermission(req.auth, 'attendance.view') || hasPermission(req.auth, 'attendance.manage') || hasPermission(req.auth, 'employee.update');
+    const empId = Number((canViewOthers && req.query.employee_id) ? req.query.employee_id : (req.auth?.user?.employee_id || 0));
+    const year = Number(req.query.year || vnNowParts().year);
+    if (!empId) return res.json({ year, items: [] });
+    const items = await getEmployeeLeaveLedger(empId, year);
+    res.json({ year, employee_id: empId, items });
+  } catch (error) { next(error); }
+});
+
+router.post('/ledger/adjust', anyPermission('attendance.manage', 'employee.update'), async (req, res, next) => {
+  try {
+    const empId = Number(req.body?.employee_id || 0);
+    assertValid(isValidNumber(empId, { min: 1, integer: true }), 'Vui lòng chọn nhân viên hợp lệ.');
+    const year = Number(req.body?.year || vnNowParts().year);
+    assertValid(isValidNumber(year, { min: 2000, max: 2200, integer: true }), 'Năm không hợp lệ.');
+    const row = await addManualLedgerAdjustment({
+      employeeId: empId,
+      year,
+      delta: req.body?.delta,
+      reason: req.body?.reason,
+      actor: actorName(req),
+      userId: req.auth?.user?.id || null
+    });
+    const balance = await getEmployeeLeaveBalanceFromLedger(empId, year);
+    res.status(201).json({ ok: true, entry: row, balance, message: 'Đã ghi nhận điều chỉnh vào sổ cái phép.' });
+  } catch (error) { next(error); }
+});
+
+router.get('/year-end-reviews', anyPermission('attendance.view', 'attendance.manage', 'employee.update'), async (req, res, next) => {
+  try {
+    const items = await listYearEndReviews({
+      from_year: req.query.from_year ? Number(req.query.from_year) : undefined,
+      to_year: req.query.to_year ? Number(req.query.to_year) : undefined,
+      status: req.query.status || undefined,
+      employee_id: req.query.employee_id || undefined
+    });
+    res.json({ items });
+  } catch (error) { next(error); }
+});
+
+router.post('/year-end-reviews/evaluate', anyPermission('attendance.manage', 'employee.update'), async (req, res, next) => {
+  try {
+    const fromYear = Number(req.body?.from_year || (vnNowParts().year - 1));
+    assertValid(isValidNumber(fromYear, { min: 2000, max: 2200, integer: true }), 'Năm đánh giá không hợp lệ.');
+    const result = await runYearEndCarryoverEvaluation({
+      fromYear,
+      asOfDate: req.body?.as_of_date || null,
+      actor: actorName(req),
+      userId: req.auth?.user?.id || null
+    });
+    res.json({ ok: true, ...result, message: `Đã tổng hợp phép tồn ${fromYear} → ${fromYear + 1} (${result.reviews.length} hồ sơ chờ HR xử lý).` });
+  } catch (error) { next(error); }
+});
+
+router.post('/year-end-reviews/:id/resolve', anyPermission('attendance.manage', 'employee.update'), async (req, res, next) => {
+  try {
+    const updated = await resolveYearEndReview({
+      reviewId: Number(req.params.id),
+      action: req.body?.action,
+      reason: req.body?.reason,
+      extendedUntil: req.body?.extended_until || null,
+      actor: actorName(req),
+      userId: req.auth?.user?.id || null
+    });
+    res.json({ ok: true, item: updated, message: `Đã xử lý phép tồn: ${updated.action}.` });
+  } catch (error) { next(error); }
+});
 
 router.get('/types', async (req, res, next) => {
   try {
@@ -24,9 +130,21 @@ router.get('/balance', async (req, res, next) => {
   try {
     const canViewOthers = hasPermission(req.auth, 'attendance.view') || hasPermission(req.auth, 'attendance.manage') || hasPermission(req.auth, 'employee.update');
     const empId = Number((canViewOthers && req.query.employee_id) ? req.query.employee_id : (req.auth?.user?.employee_id || 0));
-    if (!empId) return res.json({ year: vnNowParts().year, annual_quota: 12, used_annual: 0, remaining_annual: 12 });
-    const balance = await getEmployeeLeaveBalance(empId, Number(req.query.year || vnNowParts().year));
-    res.json(balance);
+    const policy = await getLeavePolicy();
+    const yr = Number(req.query.year || vnNowParts().year);
+    if (!empId) {
+      return res.json({
+        year: yr,
+        annual_quota: policy.annual_entitlement_days,
+        used_annual: 0,
+        remaining_annual: policy.annual_entitlement_days,
+        available_annual: policy.annual_entitlement_days,
+        allow_advance: policy.allow_advance,
+        policy
+      });
+    }
+    const balance = await getEmployeeLeaveBalance(empId, yr);
+    res.json({ ...balance, policy });
   } catch (error) { next(error); }
 });
 
@@ -72,18 +190,6 @@ router.get('/requests', async (req, res, next) => {
     });
   } catch (error) { next(error); }
 });
-
-async function resolveLeavePricing({ kind, leaveType, employee, totalDays, startDate }) {
-  const code = String(leaveType?.leave_code || '').toUpperCase();
-  const needsBalance = kind !== 'overtime'
-    && code === 'ANNUAL'
-    && Number(leaveType?.is_paid ?? 0) === 1
-    && employee?.employment_status !== 'probation';
-  const remainingAnnual = needsBalance
-    ? (await getEmployeeLeaveBalance(Number(employee.id), Number(String(startDate || '').slice(0, 4)))).remaining_annual
-    : 0;
-  return computeLeavePricing({ kind, leaveType, employee, totalDays, remainingAnnual });
-}
 
 async function validateLeaveOrOtRules({ kind, employeeId, startDate, endDate, hours, excludeId = null }) {
   if (kind === 'leave') {
@@ -151,51 +257,19 @@ router.post('/requests', async (req, res, next) => {
     if (kind === 'overtime') {
       assertValid(isValidNumber(req.body.hours, { min: 0.5, max: 12 }), 'Số giờ OT phải từ 0,5 đến 12 giờ.');
       assertValid(Number(req.body.hours) * 2 % 1 === 0, 'Số giờ OT phải theo bước 0,5 giờ.');
+      await validateLeaveOrOtRules({ kind, employeeId, startDate: start_date, endDate: end_date, hours: req.body.hours });
     }
 
-    await validateLeaveOrOtRules({ kind, employeeId, startDate: start_date, endDate: end_date, hours: req.body.hours });
-    const totalDays = kind === 'overtime' ? 0 : await countWorkingLeaveDays(start_date, end_date);
-    if (kind === 'leave') assertValid(totalDays > 0, 'Khoảng ngày đã chọn chỉ rơi vào Chủ nhật hoặc ngày lễ, không cần tạo đơn nghỉ phép.');
-
-    const pricing = await resolveLeavePricing({
-      kind, leaveType, employee, totalDays, startDate: start_date
-    });
-
-    const id = await nextId('leave_requests');
-    const row = {
-      id,
-      company_id: 1,
-      employee_id: employeeId,
-      user_id: req.auth?.user?.id || null,
-      request_kind: kind,
-      leave_type_id: kind === 'overtime' ? null : Number(leaveType?.id || 1),
-      leave_code: kind === 'overtime' ? 'OVERTIME' : (leaveType?.leave_code || 'ANNUAL'),
-      leave_name: pricing.leaveName,
-      is_paid: pricing.isPaid,
-      paid_days: kind === 'overtime' ? 0 : pricing.paid_days,
-      unpaid_days: kind === 'overtime' ? 0 : pricing.unpaid_days,
-      pricing_note: pricing.pricing_note || null,
-      start_date,
-      end_date,
-      total_days: kind === 'overtime' ? 0 : totalDays,
-      hours: kind === 'overtime' ? Math.max(0.5, Number(req.body.hours || 2)) : 0,
+    const row = await createLeaveRequestWithLock({
+      employee,
+      kind,
+      leaveType,
+      startDate: start_date,
+      endDate: end_date,
+      hours: req.body.hours,
       reason,
-      status: 'pending',
-      reviewed_by: null,
-      reviewed_at: null,
-      review_note: null,
-      created_at: new Date(),
-      updated_at: new Date()
-    };
-
-    await LeaveRequests.create(row);
-    await audit(req, {
-      module: 'leave',
-      action: 'create',
-      recordType: 'leave_request',
-      recordId: id,
-      employeeId,
-      description: `${kind === 'overtime' ? 'Đăng ký OT' : 'Đơn nghỉ phép'} (${start_date}${end_date !== start_date ? ' → ' + end_date : ''})`
+      userId: req.auth?.user?.id || null,
+      actor: actorName(req)
     });
 
     res.status(201).json(row);
@@ -204,65 +278,48 @@ router.post('/requests', async (req, res, next) => {
 
 router.post('/requests/:id/review', anyPermission('attendance.manage', 'employee.update'), async (req, res, next) => {
   try {
-    assertValid(['approved', 'rejected'].includes(req.body.status), 'Trạng thái duyệt không hợp lệ.');
     const id = Number(req.params.id);
-    const existing = await LeaveRequests.findOne({ id: { $in: idVariants(id) }, status: 'pending' }).lean();
-    if (!existing) return res.status(404).json({ message: 'Đơn không tồn tại hoặc đã được xử lý.' });
     const isSuperAdmin = Boolean(req.auth?.isSuperAdmin || Number(req.auth?.user?.is_super_admin) === 1);
-    if (req.auth?.user?.employee_id && Number(req.auth.user.employee_id) === Number(existing.employee_id) && !isSuperAdmin) {
-      return res.status(403).json({ message: 'Không thể tự duyệt đơn của chính mình.' });
-    }
-
-    const status = req.body.status;
-    let approvedRow = existing;
-    const reviewPatch = {
-      status,
-      reviewed_by: req.auth?.user?.id || null,
-      reviewed_at: new Date(),
-      review_note: req.body.review_note || null,
-      updated_at: new Date()
-    };
-
-    if (status === 'approved' && existing.request_kind !== 'overtime') {
-      const [employee, rawTypes] = await Promise.all([
-        employeeById(existing.employee_id),
-        LeaveTypes.find({}).lean()
-      ]);
-      const types = hydrateLegacyIds('leave_types', rawTypes);
-      const leaveType = types.find(t => Number(t.id) === Number(existing.leave_type_id));
-      if (employee) {
-        const pricing = await resolveLeavePricing({
-          kind: existing.request_kind || 'leave',
-          leaveType,
-          employee,
-          totalDays: Number(existing.total_days || 1),
-          startDate: String(existing.start_date || '')
-        });
-        reviewPatch.is_paid = pricing.isPaid;
-        reviewPatch.leave_name = pricing.leaveName;
-        reviewPatch.paid_days = pricing.paid_days;
-        reviewPatch.unpaid_days = pricing.unpaid_days;
-        reviewPatch.pricing_note = pricing.pricing_note || null;
-        approvedRow = { ...existing, ...reviewPatch };
-      }
-    }
-
-    await LeaveRequests.updateOne({ _id: existing._id }, { $set: reviewPatch });
-
-    if (status === 'approved') {
-      await syncApprovedPaidLeaveToAttendance(approvedRow, req.auth?.user?.id || null);
-    }
-
-    await audit(req, {
-      module: 'leave',
-      action: 'review',
-      recordType: 'leave_request',
-      recordId: id,
-      employeeId: existing.employee_id,
-      description: `${status === 'approved' ? 'Duyệt' : 'Từ chối'} đơn ${existing.request_kind === 'overtime' ? 'tăng ca' : 'nghỉ phép'} #${id}`
+    const updated = await reviewLeaveRequestWithLock({
+      requestId: id,
+      status: req.body.status,
+      reviewerUserId: req.auth?.user?.id || null,
+      reviewerLabel: actorName(req),
+      reviewNote: req.body.review_note || null,
+      isSuperAdmin,
+      reviewerEmployeeId: req.auth?.user?.employee_id || null
     });
 
-    res.json({ ok: true });
+    if (req.body.status === 'approved') {
+      await syncApprovedPaidLeaveToAttendance(updated, req.auth?.user?.id || null);
+    }
+
+    res.json({ ok: true, item: updated });
+  } catch (error) { next(error); }
+});
+
+router.post('/requests/:id/cancel', async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const existing = await LeaveRequests.findOne({ id: { $in: idVariants(id) } }).lean();
+    if (!existing) return res.status(404).json({ message: 'Đơn không tồn tại.' });
+
+    const canManage = hasPermission(req.auth, 'attendance.manage') || hasPermission(req.auth, 'employee.update');
+    const currentEmpId = Number(req.auth?.user?.employee_id || 0);
+    assertValid(
+      canManage || (Number(existing.employee_id) === currentEmpId && ['pending', 'approved'].includes(existing.status)),
+      'Bạn không có quyền hủy đơn này.'
+    );
+    assertValid(['pending', 'approved'].includes(existing.status), 'Chỉ có thể hủy đơn đang chờ duyệt hoặc đã duyệt.');
+
+    await cancelLeaveRequestWithLock({
+      requestId: id,
+      actor: actorName(req),
+      userId: req.auth?.user?.id || null,
+      reason: String(req.body?.reason || 'Hủy đơn nghỉ phép').trim(),
+      deleteRecord: false
+    });
+    res.json({ ok: true, message: 'Đã hủy đơn và hoàn phép năm vào sổ cái (nếu có).' });
   } catch (error) { next(error); }
 });
 
@@ -301,44 +358,22 @@ router.put('/requests/:id', async (req, res, next) => {
     if (kind === 'overtime') {
       assertValid(isValidNumber(req.body.hours, { min: 0.5, max: 12 }), 'Số giờ OT phải từ 0,5 đến 12 giờ.');
       assertValid(Number(req.body.hours) * 2 % 1 === 0, 'Số giờ OT phải theo bước 0,5 giờ.');
+      await validateLeaveOrOtRules({ kind, employeeId: existing.employee_id, startDate: start_date, endDate: end_date, hours: req.body.hours ?? existing.hours, excludeId: id });
     }
 
-    await validateLeaveOrOtRules({ kind, employeeId: existing.employee_id, startDate: start_date, endDate: end_date, hours: req.body.hours ?? existing.hours, excludeId: id });
-    const totalDays = kind === 'overtime' ? 0 : await countWorkingLeaveDays(start_date, end_date);
-    if (kind === 'leave') assertValid(totalDays > 0, 'Khoảng ngày đã chọn chỉ rơi vào Chủ nhật hoặc ngày lễ.');
-
-    const pricing = await resolveLeavePricing({
-      kind, leaveType, employee, totalDays, startDate: start_date
-    });
-
-    const patch = {
-      request_kind: kind,
-      leave_type_id: kind === 'overtime' ? null : Number(leaveType?.id || 1),
-      leave_code: kind === 'overtime' ? 'OVERTIME' : (leaveType?.leave_code || 'ANNUAL'),
-      leave_name: pricing.leaveName,
-      is_paid: pricing.isPaid,
-      paid_days: kind === 'overtime' ? 0 : pricing.paid_days,
-      unpaid_days: kind === 'overtime' ? 0 : pricing.unpaid_days,
-      pricing_note: pricing.pricing_note || null,
-      start_date,
-      end_date,
-      total_days: totalDays,
-      hours: kind === 'overtime' ? Math.max(0.5, Number(req.body.hours || 2)) : 0,
+    const updated = await updateLeaveRequestWithLock({
+      requestId: id,
+      employee,
+      kind,
+      leaveType,
+      startDate: start_date,
+      endDate: end_date,
+      hours: req.body.hours ?? existing.hours,
       reason,
-      updated_at: new Date()
-    };
-
-    await LeaveRequests.updateOne({ _id: existing._id }, { $set: patch });
-    await audit(req, {
-      module: 'leave',
-      action: 'update',
-      recordType: 'leave_request',
-      recordId: id,
-      employeeId: existing.employee_id,
-      description: `Cập nhật đơn #${id} (${start_date}${end_date !== start_date ? ' → ' + end_date : ''})`
+      userId: req.auth?.user?.id || null
     });
 
-    res.json({ ok: true, item: { ...existing, ...patch } });
+    res.json({ ok: true, item: updated });
   } catch (error) { next(error); }
 });
 
@@ -352,16 +387,12 @@ router.delete('/requests/:id', async (req, res, next) => {
     const currentEmpId = Number(req.auth?.user?.employee_id || 0);
     assertValid(canManage || (Number(existing.employee_id) === currentEmpId && existing.status === 'pending'), 'Bạn không có quyền xóa đơn này.');
 
-    await LeaveRequests.deleteOne({ _id: existing._id });
-    await AttendanceRecords.deleteMany({ leave_request_id: { $in: idVariants(id) } });
-
-    await audit(req, {
-      module: 'leave',
-      action: 'delete',
-      recordType: 'leave_request',
-      recordId: id,
-      employeeId: existing.employee_id,
-      description: `Xóa đơn ${existing.request_kind === 'overtime' ? 'tăng ca' : 'nghỉ phép'} #${id}`
+    await cancelLeaveRequestWithLock({
+      requestId: id,
+      actor: actorName(req),
+      userId: req.auth?.user?.id || null,
+      reason: String(req.body?.reason || 'Xóa đơn nghỉ phép').trim(),
+      deleteRecord: true
     });
 
     res.json({ ok: true });

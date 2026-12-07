@@ -16,6 +16,7 @@ import {
   normalizePayrollSettings,
   resolveStandardWorkDays
 } from './payrollEngine.js';
+import { getEmployeeLeaveBalanceFromLedger } from './leavePolicyService.js';
 import { enrichEmployees, employeeById } from './employeeService.js';
 import { nextId } from '../utils/id.js';
 import { idVariants } from '../utils/legacyId.js';
@@ -708,7 +709,7 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
           } else {
             unpaidLeaveDays += dayScale;
           }
-          days[d] = { type: rec.status, label: rec.check_out_label || (isPaid ? 'Nghỉ phép hưởng lương' : 'Nghỉ không lương'), unit };
+          days[d] = { type: rec.status, label: rec.check_out_label || (isPaid ? 'Nghỉ phép hưởng lương' : 'Nghỉ không phép (không hưởng lương)'), unit };
         } else if (isHoliday) {
           // Paid holiday with actual punch: preserve paid holiday unit (100%) AND add holiday OT (300% day / 390% night)
           const holidayUnit = dow !== 0 ? dayScale : 0;
@@ -830,7 +831,7 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
         }
         const label = isPaid
           ? (leave.leave_name || lt?.leave_name || 'Nghỉ phép')
-          : (leave.leave_name || 'Nghỉ không phép (không lương)');
+          : (leave.leave_name || 'Nghỉ không phép (không hưởng lương)');
         days[d] = { type: isPaid ? 'paid_leave' : 'unpaid_leave', label, unit: isPaid ? dayScale : 0 };
       } else if (dow === 0) {
         if (reqOtHours > 0) {
@@ -844,7 +845,7 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
           overtimeWeightedHours += computeNightOtWeight({ otHours: reqOtHours, dayType }).weightedHours;
         }
         unpaidLeaveDays += dayScale;
-        days[d] = { type: 'unpaid_leave', label: 'Nghỉ không phép (không lương)', unit: 0 };
+        days[d] = { type: 'unpaid_leave', label: 'Nghỉ không phép (không hưởng lương)', unit: 0 };
       } else {
         if (reqOtHours > 0) {
           overtimeHours += reqOtHours;
@@ -918,74 +919,7 @@ export async function countWorkingLeaveDays(startDateStr, endDateStr) {
 
 export async function getEmployeeLeaveBalance(employeeId, year = vnNowParts().year) {
   await ensureAttendanceDefaults();
-  const types = hydrateLegacyIds('leave_types', await LeaveTypes.find({ status: 'active' }).lean());
-  const annualType = types.find(t => t.leave_code === 'ANNUAL') || types[0];
-  const baseQuota = Number(annualType?.annual_quota || 12);
-  const employee = await employeeById(employeeId);
-
-  let accruedMonths = baseQuota;
-  let seniorityBonus = 0;
-  if (employee?.join_date) {
-    const jd = new Date(employee.join_date);
-    if (!Number.isNaN(jd.getTime())) {
-      const jy = jd.getUTCFullYear();
-      const jm = jd.getUTCMonth() + 1;
-      if (jy < year) {
-        accruedMonths = baseQuota;
-        seniorityBonus = Math.floor(Math.max(0, year - jy) / 5); // +1 day per 5 years (Art. 114 Labor Code 2019)
-      } else if (jy === year) {
-        accruedMonths = Math.max(1, Math.min(baseQuota, 12 - jm + 1));
-      } else {
-        accruedMonths = 0;
-      }
-    }
-  }
-
-  const isProbation = employee?.employment_status === 'probation';
-  const quota = isProbation ? 0 : Math.min(baseQuota, accruedMonths) + seniorityBonus;
-
-  const start = `${year}-01-01`;
-  const end = `${year}-12-31`;
-  const approved = await LeaveRequests.find({
-    employee_id: { $in: idVariants(employee?.id ?? employeeId) },
-    request_kind: { $ne: 'overtime' },
-    status: 'approved',
-    start_date: { $lte: end },
-    end_date: { $gte: start }
-  }).lean();
-
-  // Only ANNUAL paid leave deducts from the annual leave quota (marriage/bereavement/sick do not).
-  let usedAnnual = 0;
-  for (const r of approved) {
-    if (r.leave_code === 'ANNUAL' && Number(r.is_paid ?? 0) === 1) {
-      const s = String(r.start_date || '').slice(0, 10);
-      const e = String(r.end_date || '').slice(0, 10);
-      if (s >= start && e <= end) {
-        const paidUsed = (r.paid_days !== undefined && r.paid_days !== null)
-          ? Number(r.paid_days)
-          : Number(r.total_days);
-        usedAnnual += Math.max(0, paidUsed || 0);
-      } else {
-        const clampedStart = s < start ? start : s;
-        const clampedEnd = e > end ? end : e;
-        const clampedDays = await countWorkingLeaveDays(clampedStart, clampedEnd);
-        const paidCap = (r.paid_days !== undefined && r.paid_days !== null) ? Number(r.paid_days) : clampedDays;
-        usedAnnual += Math.max(0, Math.min(clampedDays, paidCap));
-      }
-    }
-  }
-
-  return {
-    year,
-    is_probation: isProbation,
-    employment_status: employee?.employment_status || 'active',
-    accrued_during_probation: 0,
-    seniority_bonus: isProbation ? 0 : seniorityBonus,
-    annual_quota: quota,
-    used_annual: usedAnnual,
-    remaining_annual: Math.max(0, quota - usedAnnual),
-    total_approved_requests: approved.length
-  };
+  return getEmployeeLeaveBalanceFromLedger(employeeId, year);
 }
 
 export async function syncApprovedLeaveToAttendance(leaveRequest, reviewerUserId = null) {
@@ -1012,7 +946,7 @@ export async function syncApprovedLeaveToAttendance(leaveRequest, reviewerUserId
   const paidHolidaySet = new Set(holidays.filter(h => Number(h.is_paid ?? 1) === 1).map(h => h.holiday_date));
 
   const paidLabel = leaveRequest.leave_name || lt?.leave_name || 'Nghỉ phép hưởng lương';
-  const unpaidLabel = 'Nghỉ không phép (không lương)';
+  const unpaidLabel = 'Nghỉ không phép (không hưởng lương)';
   const hasExplicitSplit = leaveRequest.paid_days !== undefined && leaveRequest.paid_days !== null && Number(leaveRequest.unpaid_days || 0) > 0;
   let remainingPaidDays = hasExplicitSplit ? Math.max(0, Number(leaveRequest.paid_days) || 0) : null;
   let synced = 0;

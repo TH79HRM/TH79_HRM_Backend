@@ -3,6 +3,8 @@ import mongoose from 'mongoose';
 import {
   AuditLogs,
   Companies,
+  EmployeeContracts,
+  EmployeeStatusHistory,
   Employees,
   PayrollItems,
   PayrollPeriods,
@@ -28,6 +30,7 @@ import {
   resolveStatutoryCaps,
   resolveStandardWorkDays,
   computeCalendarStandardWorkDays,
+  computeResignationUnusedLeavePayout,
   compareStandardWorkDaysImpact,
   normalizePayrollSettings,
   calculatePayrollItem,
@@ -36,6 +39,7 @@ import {
   positive,
   roundMoney
 } from '../services/payrollEngine.js';
+import { getEmployeeLeaveBalanceFromLedger } from '../services/leavePolicyService.js';
 
 const router = Router();
 
@@ -447,11 +451,72 @@ router.get('/periods/:id', can('payroll.view'), async (req, res, next) => {
     ]);
 
     const employeeMap = new Map(employees.map(emp => [Number(emp.id), emp]));
+    const periodSummary = formatPeriodSummary(period, items, settings);
+
+    // Informational unused annual leave payout for resigned/terminated employees
+    // under Art. 113(3) Labor Code 2019 & Clause 3 Art. 67 Decree 145/2020/NĐ-CP
+    // (preceding month contract salary / standard work days, without altering tax/SI formulas).
+    const periodMonthStr = `${period.salary_year}-${String(period.salary_month).padStart(2, '0')}`;
+    const resignedEmployees = await Employees.find({
+      $or: [{ deleted_at: null }, { deleted_at: { $exists: false } }],
+      employment_status: { $in: ['resigned', 'terminated'] }
+    }).lean();
+    const resignedInOrRelevant = resignedEmployees.filter(emp => {
+      if (employeeMap.has(Number(emp.id))) return true;
+      const termRaw = emp.termination_date || emp.resignation_date || emp.updated_at;
+      if (!termRaw) return false;
+      const ym = new Date(termRaw).toISOString().slice(0, 7);
+      return ym === periodMonthStr;
+    });
+
+    const resignedLeavePayouts = [];
+    if (resignedInOrRelevant.length) {
+      const rIds = resignedInOrRelevant.map(e => Number(e.id)).filter(Number.isFinite);
+      const rVariants = rIds.flatMap(idVariants);
+      const [contracts, profiles, statusHist] = await Promise.all([
+        EmployeeContracts.find({ employee_id: { $in: rVariants } }).sort({ start_date: -1, id: -1 }).lean(),
+        SalaryProfiles.find({ employee_id: { $in: rVariants } }).sort({ effective_from: -1, id: -1 }).lean(),
+        EmployeeStatusHistory.find({ employee_id: { $in: rVariants } }).sort({ effective_date: -1, id: -1 }).lean()
+      ]);
+
+      for (const emp of resignedInOrRelevant) {
+        const empId = Number(emp.id);
+        const exitHist = statusHist.find(h => Number(h.employee_id) === empId && ['resigned', 'terminated'].includes(h.new_status || h.status));
+        const termDate = emp.termination_date || emp.resignation_date || exitHist?.effective_date || `${periodMonthStr}-28`;
+        const termYmd = new Date(termDate).toISOString().slice(0, 10);
+        const termYear = Number(termYmd.slice(0, 4)) || Number(period.salary_year);
+        const bal = await getEmployeeLeaveBalanceFromLedger(empId, termYear, { asOfDate: termYmd });
+        if (bal.remaining_annual <= 0) continue;
+
+        const dt = new Date(`${termYmd}T00:00:00Z`);
+        const prevM = dt.getUTCMonth() === 0 ? 12 : dt.getUTCMonth();
+        const prevY = dt.getUTCMonth() === 0 ? dt.getUTCFullYear() - 1 : dt.getUTCFullYear();
+        const prevMonthEnd = `${prevY}-${String(prevM).padStart(2, '0')}-28`;
+
+        const empContract = contracts.find(c =>
+          Number(c.employee_id) === empId &&
+          (!c.start_date || String(c.start_date).slice(0, 10) <= prevMonthEnd)
+        ) || contracts.find(c => Number(c.employee_id) === empId);
+        const empProfile = profiles.find(p => Number(p.employee_id) === empId);
+        const precedingSalary = nonNegative(
+          empContract?.base_salary ?? empContract?.salary ?? empContract?.contract_salary ?? empProfile?.base_salary ?? 0
+        );
+
+        resignedLeavePayouts.push(computeResignationUnusedLeavePayout({
+          employee: { ...emp, termination_date: termYmd },
+          remainingUnusedDays: bal.remaining_annual,
+          precedingMonthContractSalary: precedingSalary,
+          standardWorkDays: periodSummary.standard_work_days,
+          terminationDate: termYmd
+        }));
+      }
+    }
 
     res.json({
-      period: formatPeriodSummary(period, items, settings),
+      period: periodSummary,
       items: items.map(x => formatItemForClient(x, employeeMap.get(Number(x.employee_id)) || null, canViewSensitive)),
-      settings
+      settings,
+      resigned_leave_payouts: resignedLeavePayouts
     });
   } catch (error) { next(error); }
 });
