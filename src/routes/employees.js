@@ -18,6 +18,7 @@ import { getLookupRows } from '../services/lookupCache.js';
 import { ensureOrganizationIds } from '../services/organizationService.js';
 import { hasPermission } from '../services/permissionService.js';
 import { assertValid, deriveEmploymentStatus, isValidDate, isValidEmail, isValidNumber, isValidPhone } from '../utils/validation.js';
+import { DEACTIVATED_EMPLOYEE_STATUSES, lockUsersForDeactivatedEmployees } from '../utils/userAccountHelpers.js';
 
 const router = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
@@ -216,20 +217,35 @@ router.post('/import/confirm', can('employee.import'), async (req, res) => {
   }
   assertValid(prepared.length > 0, 'Không có dòng hợp lệ để import.');
   let created = 0, updated = 0;
+  const deactivatedEmployeeIds = [];
+  const now = new Date();
   for (const {d,target} of prepared) {
     d.employment_status = deriveEmploymentStatus(d.probation_end_date, d.employment_status);
     d.contract_status_id = d.employment_status === 'probation' ? 2 : 1;
+    const isDeactivated = DEACTIVATED_EMPLOYEE_STATUSES.has(String(d.employment_status || '').trim().toLowerCase());
+    if (isDeactivated) {
+      d.resigned_at = target?.resigned_at || now;
+    }
     if (target?._id) {
-      await Employees.updateOne({ _id: target._id }, { $set: { ...d, updated_at: new Date() } });
+      await Employees.updateOne({ _id: target._id }, { $set: { ...d, updated_at: now } });
+      if (isDeactivated) {
+        const targetId = hydrateLegacyId('employees', target).id;
+        if (targetId != null) deactivatedEmployeeIds.push(targetId);
+      }
       updated++;
     } else {
       d.id = await nextId('employees');
       d.company_id = 1;
       d.employee_code = d.employee_code || `TH79-NV${String(d.id).padStart(4, '0')}`;
       d.contract_status_id = d.employment_status === 'probation' ? 2 : 1;
-      d.created_at = new Date(); d.updated_at = new Date(); d.deleted_at = null;
-      await Employees.create(d); created++;
+      d.created_at = now; d.updated_at = now; d.deleted_at = null;
+      await Employees.create(d);
+      if (isDeactivated) deactivatedEmployeeIds.push(d.id);
+      created++;
     }
+  }
+  if (deactivatedEmployeeIds.length) {
+    await lockUsersForDeactivatedEmployees(req, deactivatedEmployeeIds, { reason: 'import trạng thái nghỉ việc/ngưng hoạt động', now });
   }
   await audit(req, { module: 'employees', action: 'import', description: `Import Excel: ${created} mới, ${updated} cập nhật`, newValues: { created, updated } });
   res.json({ created, updated });
@@ -405,10 +421,22 @@ router.put('/:id', can('employee.update'), async (req, res) => {
     );
     d.contract_status_id = d.employment_status === 'probation' ? 2 : 1;
   }
-  await Employees.updateOne({ _id: old._id }, { $set: { ...d, updated_at: new Date() } });
+  const now = new Date();
+  const nextStatus = d.employment_status ?? old.employment_status;
+  const isDeactivated = DEACTIVATED_EMPLOYEE_STATUSES.has(String(nextStatus || '').trim().toLowerCase());
+  const updateOps = { $set: { ...d, updated_at: now } };
+  if (isDeactivated) {
+    if (!old.resigned_at) updateOps.$set.resigned_at = now;
+  } else if (d.employment_status && old.resigned_at) {
+    updateOps.$unset = { resigned_at: 1 };
+  }
+  await Employees.updateOne({ _id: old._id }, updateOps);
   if (hasPermission(req.auth, 'payroll.manage')) await upsertSalaryProfile(Number(old.id), req.body);
   if (d.employment_status && d.employment_status !== old.employment_status) {
-    await EmployeeStatusHistory.create({ id: await nextId('employee_status_history'), employee_id: Number(old.id), old_status: old.employment_status, new_status: d.employment_status, effective_date: new Date().toISOString().slice(0, 10), reason: 'Cập nhật hồ sơ' });
+    await EmployeeStatusHistory.create({ id: await nextId('employee_status_history'), employee_id: Number(old.id), old_status: old.employment_status, new_status: d.employment_status, effective_date: now.toISOString().slice(0, 10), reason: 'Cập nhật hồ sơ' });
+  }
+  if (isDeactivated) {
+    await lockUsersForDeactivatedEmployees(req, [old.id], { reason: `chuyển trạng thái ${nextStatus}`, now });
   }
   await audit(req, { module: 'employees', action: 'update', recordType: 'employee', recordId: old.id, employeeId: old.id, description: `Cập nhật hồ sơ nhân viên: ${old.full_name}`, oldValues: old, newValues: d });
   res.json({ ok: true, id: old.id });
@@ -433,6 +461,7 @@ router.post('/bulk-delete', can('employee.delete'), async (req, res) => {
 
   const now = new Date();
   await Employees.updateMany({ _id: { $in: mongoIds } }, { $set: { deleted_at: now, employment_status: 'inactive', updated_at: now } });
+  await lockUsersForDeactivatedEmployees(req, deleted.map(x => x.id), { reason: 'bị xóa mềm hàng loạt', now });
   await audit(req, { module: 'employees', action: 'bulk_delete', recordType: 'employee', description: `Xóa mềm hàng loạt ${deleted.length} nhân viên`, newValues: { employees: deleted } });
   res.json({ ok: true, deleted: deleted.length, message: `Đã xóa mềm ${deleted.length} nhân viên.` });
 });
@@ -444,10 +473,13 @@ router.post('/delete-all', can('employee.delete'), async (req, res) => {
     return res.status(400).json({ message: 'Xác nhận không đúng. Hãy nhập chính xác: XOA TAT CA NHAN SU' });
   }
   const filter = { $or: [{ deleted_at: null }, { deleted_at: { $exists: false } }] };
-  const count = await Employees.countDocuments(filter);
+  const affectedRows = await Employees.find(filter).select({ id: 1, employee_code: 1 }).lean();
+  const count = affectedRows.length;
   if (!count) return res.json({ ok: true, deleted: 0, message: 'Không còn nhân viên đang hoạt động để xóa.' });
   const now = new Date();
   await Employees.updateMany(filter, { $set: { deleted_at: now, employment_status: 'inactive', updated_at: now } });
+  const affectedIds = hydrateLegacyIds('employees', affectedRows).map(x => x.id).filter(id => id != null);
+  await lockUsersForDeactivatedEmployees(req, affectedIds, { reason: 'bị xóa mềm toàn bộ nhân sự', now });
   await audit(req, { module: 'employees', action: 'delete_all', recordType: 'employee', description: `Xóa mềm toàn bộ ${count} nhân viên`, newValues: { count } });
   res.json({ ok: true, deleted: count, message: `Đã xóa mềm toàn bộ ${count} nhân viên.` });
 });
@@ -455,7 +487,9 @@ router.post('/delete-all', can('employee.delete'), async (req, res) => {
 router.delete('/:id', can('employee.delete'), async (req, res) => {
   const e = await employeeById(req.params.id);
   if (!e) return res.status(404).json({ message: 'Không tìm thấy nhân viên.' });
-  await Employees.updateOne({ _id: e._id }, { $set: { deleted_at: new Date(), employment_status: 'inactive', updated_at: new Date() } });
+  const now = new Date();
+  await Employees.updateOne({ _id: e._id }, { $set: { deleted_at: now, employment_status: 'inactive', updated_at: now } });
+  await lockUsersForDeactivatedEmployees(req, [e.id], { reason: 'bị xóa mềm hồ sơ', now });
   await audit(req, { module: 'employees', action: 'delete', recordType: 'employee', recordId: e.id, employeeId: e.id, description: `Xóa mềm hồ sơ: ${e.full_name}` });
   res.json({ ok: true, message: `Đã xóa mềm hồ sơ ${e.full_name}.` });
 });

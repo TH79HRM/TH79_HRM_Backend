@@ -6,9 +6,9 @@ import bcrypt from 'bcryptjs';
 import mongoose from 'mongoose';
 import {
   Branches, Departments, Positions, Users, Roles, Permissions, UserRoles,
-  RolePermissions, UserPermissions, Employees
+  RolePermissions, UserPermissions, Employees, rawModel
 } from '../models/raw.js';
-import { can } from '../middleware/auth.js';
+import { anyPermission, can } from '../middleware/auth.js';
 import { nextId } from '../utils/id.js';
 import { audit } from '../services/auditService.js';
 import { escapeRegex } from '../utils/normalize.js';
@@ -18,9 +18,10 @@ import { isRoleEnabled, roleLabel, roleLookupFilter } from '../utils/roleIdentit
 import { ensureOrganizationIds } from '../services/organizationService.js';
 import { invalidateLookupCache } from '../services/lookupCache.js';
 import { assertValid, isValidEmail, isValidNumber } from '../utils/validation.js';
-import { generateInitialPassword, resolveAccountTypeLabel } from '../utils/userAccountHelpers.js';
+import { generateInitialPassword, getResignedPayslipViewDays, resolveAccountTypeLabel } from '../utils/userAccountHelpers.js';
 
 const router = Router();
+const SystemSettings = rawModel('system_settings');
 const userImportUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
 function userLookupFilter(raw) {
@@ -571,7 +572,10 @@ router.put('/users/:id', can('user.manage'), async (req, res, next) => {
       username,
       email,
       status: requestedStatus,
-      updated_at: new Date()
+      updated_at: new Date(),
+      ...(requestedStatus === 'active'
+        ? { auto_locked_reason: null, manual_locked: false }
+        : { auto_locked_reason: null, manual_locked: true })
     };
     const trimmedPassword = req.body.password !== undefined ? String(req.body.password).trim() : '';
     if (trimmedPassword) {
@@ -615,11 +619,12 @@ router.put('/users/:id', can('user.manage'), async (req, res, next) => {
       await Users.updateOne({ _id: target._id }, { $inc: { auth_version: 1 }, $set: { updated_at: new Date() } });
     }
 
+    const wasReactivated = target.status !== 'active' && requestedStatus === 'active';
     await audit(req, {
       module: 'users', action: 'update', recordType: 'user', recordId: legacyId,
-      description: `Cập nhật tài khoản: ${username}`,
+      description: wasReactivated ? `Kích hoạt lại tài khoản: ${username}` : `Cập nhật tài khoản: ${username}`,
       oldValues: { username: target.username, email: target.email, employee_id: target.employee_id, status: target.status },
-      newValues: { username, email, employee_id: set.employee_id, status: requestedStatus, password_changed: Boolean(req.body.password) }
+      newValues: { username, email, employee_id: set.employee_id, status: requestedStatus, password_changed: Boolean(req.body.password), reactivated: wasReactivated }
     });
     res.json({ ok: true });
   } catch (error) { next(error); }
@@ -754,6 +759,51 @@ router.put('/roles/:id', can('role.manage'), async (req, res) => {
     if (permissionIds.length) await RolePermissions.insertMany(permissionIds.map(permission_id => ({ role_id: id, permission_id })));
   }
   res.json({ ok: true });
+});
+
+router.get('/settings', anyPermission('system.manage', 'user.view', 'role.view', 'organization.view'), async (req, res, next) => {
+  try {
+    const resigned_payslip_view_days = await getResignedPayslipViewDays({ SystemSettingsModel: SystemSettings });
+    res.json({ resigned_payslip_view_days });
+  } catch (error) { next(error); }
+});
+
+router.put('/settings', anyPermission('system.manage', 'user.manage'), async (req, res, next) => {
+  try {
+    const rawDays = req.body?.resigned_payslip_view_days;
+    assertValid(
+      isValidNumber(rawDays, { min: 0, max: 3650, integer: true }),
+      'Số ngày cho phép xem phiếu lương sau nghỉ việc phải là số nguyên từ 0 đến 3650.'
+    );
+    const nextDays = Math.floor(Number(rawDays));
+    const prevDays = await getResignedPayslipViewDays({ SystemSettingsModel: SystemSettings });
+    const now = new Date();
+
+    await SystemSettings.updateOne(
+      { key: 'security_auth' },
+      {
+        $set: {
+          key: 'security_auth',
+          company_id: 1,
+          resigned_payslip_view_days: nextDays,
+          updated_at: now,
+          updated_by: req.auth?.user?.id ?? null
+        }
+      },
+      { upsert: true }
+    );
+
+    await audit(req, {
+      module: 'system',
+      action: 'update_settings',
+      recordType: 'system_settings',
+      description: `Cập nhật số ngày xem phiếu lương sau nghỉ việc: ${prevDays} → ${nextDays} ngày`,
+      oldValues: { resigned_payslip_view_days: prevDays },
+      newValues: { resigned_payslip_view_days: nextDays }
+    });
+
+    res.json({ ok: true, resigned_payslip_view_days: nextDays });
+  } catch (error) { next(error); }
 });
 
 export default router;
