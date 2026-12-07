@@ -14,7 +14,14 @@ import { audit } from '../services/auditService.js';
 import { escapeRegex } from '../utils/normalize.js';
 import { idVariants } from '../utils/legacyId.js';
 import { hydrateLegacyId, hydrateLegacyIds } from '../utils/legacySeedIdentity.js';
-import { isRoleEnabled, roleLabel, roleLookupFilter } from '../utils/roleIdentity.js';
+import {
+  isRoleEnabled,
+  resolveDefaultEmployeeRole,
+  resolveUserRoleDisplay,
+  resolveUserRolesFromLinks,
+  roleLabel,
+  roleLookupFilter
+} from '../utils/roleIdentity.js';
 import { ensureOrganizationIds } from '../services/organizationService.js';
 import { invalidateLookupCache } from '../services/lookupCache.js';
 import { assertValid, isValidEmail, isValidNumber } from '../utils/validation.js';
@@ -305,30 +312,33 @@ router.get('/users', can('user.view'), async (req, res, next) => {
   try {
     const rawUsers = await Users.find({}).sort({ id: 1, created_at: 1 }).lean();
     const users = hydrateLegacyIds('users', rawUsers);
-    const userIds = users.flatMap(x => idVariants(x.id));
+    const userIds = [
+      ...new Set([
+        ...users.flatMap(x => idVariants(x.id)),
+        ...users.map(x => x._id && String(x._id)).filter(Boolean)
+      ])
+    ];
     const [links, rawRoles, rawEmployees] = await Promise.all([
       userIds.length ? UserRoles.find({ user_id: { $in: userIds } }).lean() : [],
       Roles.find({}).lean(),
-      Employees.find({ $or: [{ deleted_at: null }, { deleted_at: { $exists: false } }] }).lean()
+      Employees.find({}).select({ id: 1, full_name: 1, employee_code: 1, employment_status: 1, deleted_at: 1 }).lean()
     ]);
     const roles = hydrateLegacyIds('roles', rawRoles);
     const employees = hydrateLegacyIds('employees', rawEmployees);
-    const rm = new Map(roles.map(x => [Number(x.id), x]));
     const em = new Map(employees.map(x => [Number(x.id), x]));
     res.json({
       items: users.map(({ password_hash, password, passwordHash, auth_version, ...u }) => {
-        const assignedRoles = links
-          .filter(l => String(l.user_id) === String(u.id))
-          .map(l => rm.get(Number(l.role_id)))
-          .filter(Boolean);
+        const assignedRoles = resolveUserRolesFromLinks(u, links, roles);
+        const linkedEmp = em.get(Number(u.employee_id));
         return {
           ...u,
           _id: u._id ? String(u._id) : u._id,
           // Use Mongo _id for management actions so duplicate/migrated legacy ids
           // can never make the wrong account get edited.
           manage_id: u._id ? String(u._id) : u.id,
-          employee_name: em.get(Number(u.employee_id))?.full_name || null,
+          employee_name: linkedEmp?.full_name || null,
           roles: assignedRoles,
+          role_display: resolveUserRoleDisplay(u, assignedRoles),
           account_type: resolveAccountTypeLabel(u, assignedRoles)
         };
       })
@@ -517,7 +527,21 @@ router.post('/users', can('user.manage'), async (req, res, next) => {
       updated_at: new Date()
     };
     await Users.create(row);
-    const roleIds = Array.isArray(req.body.role_ids) ? req.body.role_ids.map(Number).filter(Number.isFinite) : [];
+    let roleIds = Array.isArray(req.body.role_ids) ? req.body.role_ids.map(Number).filter(Number.isFinite) : [];
+    if (req.body.role_ids === undefined && !row.is_super_admin) {
+      const [rawRoles, rp, perms] = await Promise.all([
+        Roles.find({}).lean(),
+        RolePermissions.find({}).lean(),
+        Permissions.find({}).lean()
+      ]);
+      const defaultRole = resolveDefaultEmployeeRole(hydrateLegacyIds('roles', rawRoles), {
+        rolePermissions: rp,
+        permissions: hydrateLegacyIds('permissions', perms)
+      });
+      if (defaultRole?.id != null && Number.isFinite(Number(defaultRole.id))) {
+        roleIds = [Number(defaultRole.id)];
+      }
+    }
     let assignedRoles = [];
     if (roleIds.length) {
       await UserRoles.insertMany(roleIds.map(r => ({ user_id: id, role_id: r })));
