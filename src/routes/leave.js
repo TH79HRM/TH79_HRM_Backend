@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { AttendanceRecords, Employees, LeaveRequests, LeaveTypes, PublicHolidays } from '../models/raw.js';
+import { AttendanceRecords, Employees, LeaveRequests, LeaveTypes, PublicHolidays, Users } from '../models/raw.js';
 import { anyPermission } from '../middleware/auth.js';
 import { hasPermission } from '../services/permissionService.js';
 import { nextId } from '../utils/id.js';
@@ -163,26 +163,31 @@ router.get('/requests', async (req, res, next) => {
     if (req.query.status) filter.status = req.query.status;
     if (req.query.kind) filter.request_kind = req.query.kind;
 
-    const [items, rawTypes, rawEmps] = await Promise.all([
+    const [items, rawTypes, rawEmps, rawUsers] = await Promise.all([
       LeaveRequests.find(filter).sort({ id: -1, created_at: -1 }).lean(),
       LeaveTypes.find({}).lean(),
-      Employees.find({ $or: [{ deleted_at: null }, { deleted_at: { $exists: false } }] }).lean()
+      Employees.find({ $or: [{ deleted_at: null }, { deleted_at: { $exists: false } }] }).lean(),
+      Users.find({}, { id: 1, username: 1, full_name: 1 }).lean()
     ]);
 
     const types = hydrateLegacyIds('leave_types', rawTypes);
     const typeMap = new Map(types.map(t => [Number(t.id), t]));
     const emps = await enrichEmployees(rawEmps);
     const empMap = new Map(emps.map(e => [Number(e.id), e]));
+    const userMap = new Map(rawUsers.map(u => [Number(u.id), u.full_name || u.username || '']));
 
     res.json({
       items: items.map(r => {
         const emp = empMap.get(Number(r.employee_id));
         const lt = typeMap.get(Number(r.leave_type_id));
+        const reviewerName = r.reviewed_by_name
+          || (r.reviewed_by != null ? (userMap.get(Number(r.reviewed_by)) || (typeof r.reviewed_by === 'string' ? r.reviewed_by : '')) : '');
         return {
           ...r,
           employee_name: emp?.full_name || '',
           employee_code: emp?.employee_code || '',
           branch_name: emp?.branch_name || '',
+          reviewed_by_name: reviewerName,
           leave_name: r.request_kind === 'overtime' ? 'Đăng ký tăng ca (OT)' : (r.leave_name || lt?.leave_name || 'Nghỉ phép'),
           is_paid: r.request_kind === 'overtime' ? 1 : (r.is_paid ?? lt?.is_paid ?? 0)
         };

@@ -9,6 +9,7 @@ import {
   Employees,
   LeaveRequests,
   PublicHolidays,
+  Users,
   WorkShifts
 } from '../models/raw.js';
 import { anyPermission, can } from '../middleware/auth.js';
@@ -891,14 +892,20 @@ router.get('/my', async (req, res, next) => {
 
 router.get('/adjustments', anyPermission('attendance.view', 'employee.update'), async (req, res, next) => {
   try {
-    const items = await AttendanceAdjustments.find({}).sort({ id: -1 }).lean();
-    const emps = await enrichEmployees(await Employees.find({}).lean());
+    const [items, rawEmps, rawUsers] = await Promise.all([
+      AttendanceAdjustments.find({}).sort({ id: -1 }).lean(),
+      Employees.find({}).lean(),
+      Users.find({}, { id: 1, username: 1, full_name: 1 }).lean()
+    ]);
+    const emps = await enrichEmployees(rawEmps);
     const em = new Map(emps.map(e => [Number(e.id), e]));
+    const um = new Map(rawUsers.map(u => [Number(u.id), u.full_name || u.username || '']));
     res.json({
       items: items.map(x => ({
         ...x,
         employee_name: em.get(Number(x.employee_id))?.full_name || '',
-        employee_code: em.get(Number(x.employee_id))?.employee_code || ''
+        employee_code: em.get(Number(x.employee_id))?.employee_code || '',
+        reviewed_by_name: x.reviewed_by_name || (x.reviewed_by != null ? (um.get(Number(x.reviewed_by)) || (typeof x.reviewed_by === 'string' ? x.reviewed_by : '')) : '')
       }))
     });
   } catch (error) { next(error); }
