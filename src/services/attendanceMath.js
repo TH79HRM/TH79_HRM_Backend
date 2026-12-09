@@ -139,6 +139,33 @@ export function vnNowParts(dateInput = new Date()) {
   return { year, month, day, hours, minutes, seconds, dateStr, timeStr, minutesOfDay: hours * 60 + minutes };
 }
 
+/** Chuẩn hóa ngày bất kỳ (Date, YYYY-MM-DD, DD/MM/YYYY, ISO) sang YYYY-MM-DD hoặc null nếu không hợp lệ. */
+export function normalizeDateStr(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+    if (iso) {
+      const y = Number(iso[1]), m = Number(iso[2]), d = Number(iso[3]);
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      }
+      return null;
+    }
+    const dmy = s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/);
+    if (dmy) {
+      const d = Number(dmy[1]), m = Number(dmy[2]), y = Number(dmy[3]);
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      }
+      return null;
+    }
+  }
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) return null;
+  return vnNowParts(dt).dateStr;
+}
+
 export function timeToMinutes(hhmm = '08:00') {
   const [h, m] = String(hhmm || '08:00').split(':').map(Number);
   return (Number.isFinite(h) ? h : 8) * 60 + (Number.isFinite(m) ? m : 0);

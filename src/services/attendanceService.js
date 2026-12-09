@@ -34,6 +34,7 @@ import {
   computeNightHours,
   computeNightOtWeight,
   computePunchMetrics,
+  normalizeDateStr,
   timeToMinutes,
   vnNowParts
 } from './attendanceMath.js';
@@ -661,7 +662,11 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
     const empRecords = recordsByEmployee.get(empId) || [];
     const recByDate = new Map(empRecords.map(r => [r.work_date, r]));
     const empLeaves = leavesByEmployee.get(empId) || [];
-    const joinDateStr = emp.join_date ? vnNowParts(emp.join_date).dateStr : null;
+    const parsedJoinDate = normalizeDateStr(emp.join_date);
+    const firstRecordDate = empRecords.reduce((min, r) => (r.work_date && (!min || r.work_date < min) ? r.work_date : min), null);
+    const joinDateStr = parsedJoinDate && firstRecordDate && firstRecordDate < parsedJoinDate
+      ? firstRecordDate
+      : parsedJoinDate;
 
     const days = {};
     let presentDays = 0;
