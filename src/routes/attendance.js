@@ -50,7 +50,7 @@ async function getAttendanceLockMessage(workDateStr) {
   const m = Number(mStr);
   if (!Number.isSafeInteger(m) || !Number.isSafeInteger(y)) return null;
   if (await isAttendanceMonthLocked(m, y)) {
-    return `Bảng công tháng ${String(m).padStart(2, '0')}/${y} đã chốt, vui lòng mở khóa kỳ lương trước khi chỉnh sửa công.`;
+    return `Bảng công tháng ${String(m).padStart(2, '0')}/${y} đang bị chốt & khóa. Để chỉnh sửa công hoặc duyệt giải trình, hãy vào Tiền lương → Mở khóa kỳ lương và chọn "Nháp · Chưa chốt công".`;
   }
   return null;
 }
