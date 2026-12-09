@@ -431,6 +431,15 @@ router.put('/:id', can('employee.update'), async (req, res) => {
     updateOps.$unset = { resigned_at: 1 };
   }
   await Employees.updateOne({ _id: old._id }, updateOps);
+  if (d.email && d.email !== String(old.email || '').trim().toLowerCase()) {
+    const linkedUsers = await Users.find({ employee_id: { $in: idVariants(old.id) } }).lean();
+    for (const lu of linkedUsers) {
+      const clash = await Users.findOne({ _id: { $ne: lu._id }, email: new RegExp(`^${d.email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }).lean();
+      if (!clash) {
+        await Users.updateOne({ _id: lu._id }, { $set: { email: d.email, updated_at: now } });
+      }
+    }
+  }
   if (hasPermission(req.auth, 'payroll.manage')) await upsertSalaryProfile(Number(old.id), req.body);
   if (d.employment_status && d.employment_status !== old.employment_status) {
     await EmployeeStatusHistory.create({ id: await nextId('employee_status_history'), employee_id: Number(old.id), old_status: old.employment_status, new_status: d.employment_status, effective_date: now.toISOString().slice(0, 10), reason: 'Cập nhật hồ sơ' });

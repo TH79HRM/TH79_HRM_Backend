@@ -609,6 +609,12 @@ router.put('/users/:id', can('user.manage'), async (req, res, next) => {
     }
 
     await Users.updateOne({ _id: target._id }, { $set: set });
+    if (set.employee_id && email && email.toLowerCase() !== String(target.email || '').trim().toLowerCase()) {
+      await Employees.updateOne(
+        { id: { $in: idVariants(set.employee_id) } },
+        { $set: { email: email.toLowerCase(), updated_at: new Date() } }
+      );
+    }
     let shouldRevokeSessions = requestedStatus !== 'active';
     if (Array.isArray(req.body.role_ids)) {
       const existingRoleLinks = await UserRoles.find({ user_id: { $in: idVariants(legacyId) } }).lean();

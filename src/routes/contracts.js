@@ -7,6 +7,7 @@ import { EmployeeContracts, EmployeeContractFiles, ContractTypes, Employees } fr
 import { can } from '../middleware/auth.js';
 import { nextId } from '../utils/id.js';
 import { idVariants } from '../utils/legacyId.js';
+import { hydrateLegacyIds } from '../utils/legacySeedIdentity.js';
 import { audit } from '../services/auditService.js';
 import { env } from '../config/env.js';
 import { enrichEmployees, employeeById } from '../services/employeeService.js';
@@ -31,66 +32,237 @@ const upload = multer({
   fileFilter: (req, file, cb) => cb(null, isAllowedUploadFile(file, { allowPdf: true }))
 });
 
-router.get('/types', can('contract.view'), async (req, res) => res.json({ items: await ContractTypes.find({ status: 'active' }).sort({ id: 1 }).lean() }));
+async function getHydratedContractTypes(activeOnly = false) {
+  const filter = activeOnly ? { status: 'active' } : {};
+  const raw = await ContractTypes.find(filter).sort({ id: 1 }).lean();
+  return hydrateLegacyIds('contract_types', raw);
+}
 
-router.get('/', can('contract.view'), async (req, res) => {
-  const rows = await EmployeeContracts.find({}).sort({ id: -1 }).lean();
-  const emps = await enrichEmployees(await Employees.find({ id: { $in: rows.map(x => x.employee_id) } }).lean());
-  const types = await ContractTypes.find({}).lean();
-  const em = new Map(emps.map(x => [Number(x.id), x]));
-  const tm = new Map(types.map(x => [Number(x.id), x]));
-  res.json({ items: rows.map(x => ({ ...x, employee: em.get(Number(x.employee_id)), contract_type_name: tm.get(Number(x.contract_type_id))?.contract_type_name })) });
-});
+async function resolveContractType(rawId) {
+  const types = await getHydratedContractTypes(true);
+  const num = Number(rawId);
+  return types.find(t => (Number.isSafeInteger(num) && Number(t.id) === num) || String(t._id) === String(rawId)) || null;
+}
 
-router.post('/', can('contract.manage'), async (req, res) => {
-  const employee = await employeeById(req.body.employee_id);
-  assertValid(employee && Number.isSafeInteger(Number(employee.id)) && Number(employee.id) > 0, 'Không tìm thấy nhân viên.');
-  const employeeId = Number(employee.id);
-  const contractTypeId = Number(req.body.contract_type_id);
-  assertValid(Number.isSafeInteger(contractTypeId) && contractTypeId > 0, 'Vui lòng chọn loại hợp đồng hợp lệ.');
-  assertValid(await ContractTypes.findOne({ id: { $in: idVariants(contractTypeId) }, status: 'active' }).lean(), 'Loại hợp đồng không hợp lệ.');
-  assertValid(isValidDate(req.body.start_date), 'Ngày bắt đầu hợp đồng không hợp lệ.');
-  if (req.body.end_date) {
-    assertValid(isValidDate(req.body.end_date), 'Ngày kết thúc hợp đồng không hợp lệ.');
-    assertValid(req.body.end_date >= req.body.start_date, 'Ngày kết thúc phải sau hoặc bằng ngày bắt đầu.');
+async function findContract(rawId) {
+  const num = Number(rawId);
+  const or = [];
+  if (Number.isSafeInteger(num) && num > 0) or.push({ id: { $in: idVariants(num) } });
+  if (mongoose.isValidObjectId(rawId)) or.push({ _id: new mongoose.Types.ObjectId(rawId) });
+  if (!or.length) return null;
+  return EmployeeContracts.findOne({ $or: or }).lean();
+}
+
+async function validateContractPayload(body, { existing = null } = {}) {
+  const ct = await resolveContractType(body.contract_type_id ?? existing?.contract_type_id);
+  assertValid(Boolean(ct), 'Vui lòng chọn loại hợp đồng hợp lệ.');
+  const startDate = String(body.start_date ?? existing?.start_date ?? '').trim();
+  const endDate = body.end_date !== undefined ? String(body.end_date || '').trim() : String(existing?.end_date || '').trim();
+  const signedDate = body.signed_date !== undefined ? String(body.signed_date || '').trim() : String(existing?.signed_date || '').trim();
+  assertValid(isValidDate(startDate), 'Ngày bắt đầu hợp đồng không hợp lệ.');
+  if (endDate) {
+    assertValid(isValidDate(endDate), 'Ngày kết thúc hợp đồng không hợp lệ.');
+    assertValid(endDate >= startDate, 'Ngày kết thúc phải sau hoặc bằng ngày bắt đầu.');
   }
-  if (req.body.signed_date) {
-    assertValid(isValidDate(req.body.signed_date), 'Ngày ký hợp đồng không hợp lệ.');
-    assertValid(!req.body.end_date || req.body.signed_date <= req.body.end_date, 'Ngày ký không thể sau ngày kết thúc hợp đồng.');
+  if (signedDate) {
+    assertValid(isValidDate(signedDate), 'Ngày ký hợp đồng không hợp lệ.');
+    assertValid(!endDate || signedDate <= endDate, 'Ngày ký không thể sau ngày kết thúc hợp đồng.');
   }
   for (const [field, label] of [['base_salary', 'Lương cơ bản'], ['allowance_amount', 'Phụ cấp']]) {
-    if (req.body[field] !== undefined && req.body[field] !== '') {
-      assertValid(isValidNumber(req.body[field], { min: 0, max: 1_000_000_000_000 }), `${label} phải là số không âm hợp lệ.`);
+    if (body[field] !== undefined && body[field] !== '' && body[field] !== null) {
+      assertValid(isValidNumber(body[field], { min: 0, max: 1_000_000_000_000 }), `${label} phải là số không âm hợp lệ.`);
     }
   }
-  assertValid(['draft', 'active', 'expired', 'terminated', 'cancelled'].includes(req.body.status || 'active'), 'Trạng thái hợp đồng không hợp lệ.');
-  const contractNo = String(req.body.contract_no || '').trim();
+  const status = String(body.status || existing?.status || 'active').trim();
+  assertValid(['draft', 'active', 'expired', 'terminated', 'cancelled'].includes(status), 'Trạng thái hợp đồng không hợp lệ.');
+  const contractNo = body.contract_no !== undefined ? String(body.contract_no || '').trim() : String(existing?.contract_no || '').trim();
   if (contractNo) {
     assertValid(contractNo.length <= 100, 'Số hợp đồng không được vượt quá 100 ký tự.');
-    assertValid(!(await EmployeeContracts.findOne({ contract_no: contractNo }).lean()), 'Số hợp đồng đã tồn tại.', 409);
+    const dupFilter = { contract_no: contractNo };
+    if (existing?._id) dupFilter._id = { $ne: existing._id };
+    assertValid(!(await EmployeeContracts.findOne(dupFilter).lean()), 'Số hợp đồng đã tồn tại.', 409);
   }
-  if (req.body.note !== undefined) assertValid(typeof req.body.note === 'string' && req.body.note.length <= 2000, 'Ghi chú hợp đồng không được vượt quá 2.000 ký tự.');
-
-  const id = await nextId('employee_contracts');
-  const row = {
-    id,
-    company_id: 1,
-    employee_id: Number(req.body.employee_id),
-    contract_type_id: Number(req.body.contract_type_id),
+  const note = body.note !== undefined ? String(body.note || '').trim() : String(existing?.note || '').trim();
+  assertValid(note.length <= 2000, 'Ghi chú hợp đồng không được vượt quá 2.000 ký tự.');
+  return {
+    contract_type_id: Number(ct.id),
     contract_no: contractNo || null,
-    start_date: req.body.start_date || null,
-    end_date: req.body.end_date || null,
-    signed_date: req.body.signed_date || null,
-    base_salary: Number(req.body.base_salary || 0),
-    allowance_amount: Number(req.body.allowance_amount || 0),
-    status: req.body.status || 'active',
-    note: req.body.note || null,
-    created_at: new Date(),
-    updated_at: new Date()
+    start_date: startDate,
+    end_date: endDate || null,
+    signed_date: signedDate || null,
+    base_salary: body.base_salary !== undefined ? Number(body.base_salary || 0) : Number(existing?.base_salary || 0),
+    allowance_amount: body.allowance_amount !== undefined ? Number(body.allowance_amount || 0) : Number(existing?.allowance_amount || 0),
+    status,
+    note: note || null
   };
-  await EmployeeContracts.create(row);
-  await audit(req, { module: 'contracts', action: 'create', recordType: 'contract', recordId: id, employeeId: row.employee_id, description: 'Tạo hợp đồng nhân viên', newValues: row });
-  res.status(201).json({ id });
+}
+
+router.get('/types', can('contract.view'), async (req, res, next) => {
+  try {
+    res.json({ items: await getHydratedContractTypes(true) });
+  } catch (error) { next(error); }
+});
+
+router.get('/', can('contract.view'), async (req, res, next) => {
+  try {
+    const [rows, types] = await Promise.all([
+      EmployeeContracts.find({}).sort({ id: -1 }).lean(),
+      getHydratedContractTypes(false)
+    ]);
+    const emps = await enrichEmployees(await Employees.find({ id: { $in: rows.map(x => x.employee_id) } }).lean());
+    const em = new Map(emps.map(x => [Number(x.id), x]));
+    const tm = new Map(types.map(x => [Number(x.id), x]));
+    res.json({
+      items: rows.map(x => ({
+        ...x,
+        employee: em.get(Number(x.employee_id)),
+        contract_type_name: tm.get(Number(x.contract_type_id))?.contract_type_name || ''
+      }))
+    });
+  } catch (error) { next(error); }
+});
+
+router.post('/', can('contract.manage'), async (req, res, next) => {
+  try {
+    const employee = await employeeById(req.body.employee_id);
+    assertValid(employee && Number.isSafeInteger(Number(employee.id)) && Number(employee.id) > 0, 'Không tìm thấy nhân viên.');
+    const fields = await validateContractPayload(req.body);
+    const id = await nextId('employee_contracts');
+    const row = {
+      id,
+      company_id: 1,
+      employee_id: Number(employee.id),
+      ...fields,
+      created_at: new Date(),
+      updated_at: new Date()
+    };
+    await EmployeeContracts.create(row);
+    await audit(req, { module: 'contracts', action: 'create', recordType: 'contract', recordId: id, employeeId: row.employee_id, description: `Tạo hợp đồng ${row.contract_no || '#' + id}`, newValues: row });
+    res.status(201).json({ id, item: row });
+  } catch (error) { next(error); }
+});
+
+router.put('/:id', can('contract.manage'), async (req, res, next) => {
+  try {
+    const existing = await findContract(req.params.id);
+    if (!existing) return res.status(404).json({ message: 'Không tìm thấy hợp đồng.' });
+    const fields = await validateContractPayload(req.body, { existing });
+    const now = new Date();
+    await EmployeeContracts.updateOne({ _id: existing._id }, { $set: { ...fields, updated_at: now } });
+    const updated = await EmployeeContracts.findById(existing._id).lean();
+    await audit(req, {
+      module: 'contracts',
+      action: 'update',
+      recordType: 'contract',
+      recordId: existing.id,
+      employeeId: existing.employee_id,
+      description: `Cập nhật hợp đồng ${fields.contract_no || '#' + existing.id}`,
+      oldValues: { contract_type_id: existing.contract_type_id, contract_no: existing.contract_no, start_date: existing.start_date, end_date: existing.end_date, base_salary: existing.base_salary, allowance_amount: existing.allowance_amount, status: existing.status },
+      newValues: fields
+    });
+    res.json({ ok: true, item: updated });
+  } catch (error) { next(error); }
+});
+
+router.post('/:id/renew', can('contract.manage'), async (req, res, next) => {
+  try {
+    const existing = await findContract(req.params.id);
+    if (!existing) return res.status(404).json({ message: 'Không tìm thấy hợp đồng cần gia hạn.' });
+    const fields = await validateContractPayload(
+      {
+        ...req.body,
+        contract_type_id: req.body.contract_type_id ?? existing.contract_type_id,
+        base_salary: req.body.base_salary !== undefined ? req.body.base_salary : existing.base_salary,
+        allowance_amount: req.body.allowance_amount !== undefined ? req.body.allowance_amount : existing.allowance_amount,
+        status: req.body.status || 'active'
+      },
+      { existing: null }
+    );
+    const now = new Date();
+    const newId = await nextId('employee_contracts');
+    const renewedRow = {
+      id: newId,
+      company_id: existing.company_id || 1,
+      employee_id: Number(existing.employee_id),
+      ...fields,
+      renewed_from_contract_id: existing.id,
+      created_at: now,
+      updated_at: now
+    };
+    await EmployeeContracts.create(renewedRow);
+    if (existing.status === 'active' || existing.status === 'draft') {
+      await EmployeeContracts.updateOne(
+        { _id: existing._id },
+        { $set: { status: 'expired', renewed_to_contract_id: newId, updated_at: now } }
+      );
+    }
+    await audit(req, {
+      module: 'contracts',
+      action: 'renew',
+      recordType: 'contract',
+      recordId: newId,
+      employeeId: renewedRow.employee_id,
+      description: `Gia hạn hợp đồng #${existing.id} → ${renewedRow.contract_no || '#' + newId} (${renewedRow.start_date} → ${renewedRow.end_date || 'Không thời hạn'})`,
+      oldValues: { previous_contract_id: existing.id, previous_end_date: existing.end_date, previous_status: existing.status },
+      newValues: renewedRow
+    });
+    res.status(201).json({ ok: true, id: newId, item: renewedRow, message: 'Đã gia hạn hợp đồng thành công.' });
+  } catch (error) { next(error); }
+});
+
+router.post('/:id/terminate', can('contract.manage'), async (req, res, next) => {
+  try {
+    const existing = await findContract(req.params.id);
+    if (!existing) return res.status(404).json({ message: 'Không tìm thấy hợp đồng.' });
+    const reason = String(req.body.reason || '').trim();
+    assertValid(reason.length >= 3 && reason.length <= 1000, 'Vui lòng nhập lý do chấm dứt hợp đồng (tối thiểu 3 ký tự).');
+    const terminatedDate = String(req.body.terminated_date || new Date().toISOString().slice(0, 10)).trim();
+    assertValid(isValidDate(terminatedDate), 'Ngày chấm dứt hợp đồng không hợp lệ.');
+    if (existing.start_date) {
+      assertValid(terminatedDate >= existing.start_date, 'Ngày chấm dứt không thể trước ngày bắt đầu hợp đồng.');
+    }
+    const now = new Date();
+    const nextNote = [existing.note, `[Chấm dứt ${terminatedDate}]: ${reason}`].filter(Boolean).join('\n').slice(0, 2000);
+    await EmployeeContracts.updateOne(
+      { _id: existing._id },
+      { $set: { status: 'terminated', end_date: terminatedDate, termination_reason: reason, terminated_at: now, note: nextNote, updated_at: now } }
+    );
+    const updated = await EmployeeContracts.findById(existing._id).lean();
+    await audit(req, {
+      module: 'contracts',
+      action: 'terminate',
+      recordType: 'contract',
+      recordId: existing.id,
+      employeeId: existing.employee_id,
+      description: `Chấm dứt hợp đồng ${existing.contract_no || '#' + existing.id}: ${reason}`,
+      oldValues: { status: existing.status, end_date: existing.end_date },
+      newValues: { status: 'terminated', end_date: terminatedDate, reason }
+    });
+    res.json({ ok: true, item: updated, message: 'Đã chấm dứt hợp đồng.' });
+  } catch (error) { next(error); }
+});
+
+router.delete('/:id', can('contract.manage'), async (req, res, next) => {
+  try {
+    const existing = await findContract(req.params.id);
+    if (!existing) return res.status(404).json({ message: 'Không tìm thấy hợp đồng.' });
+    const files = await EmployeeContractFiles.find({ employee_contract_id: existing.id }).lean();
+    for (const file of files) {
+      await deleteStoredAsset(file).catch(() => {});
+    }
+    await EmployeeContractFiles.deleteMany({ employee_contract_id: existing.id });
+    await EmployeeContracts.deleteOne({ _id: existing._id });
+    await audit(req, {
+      module: 'contracts',
+      action: 'delete',
+      recordType: 'contract',
+      recordId: existing.id,
+      employeeId: existing.employee_id,
+      description: `Xóa hợp đồng ${existing.contract_no || '#' + existing.id}`,
+      oldValues: existing
+    });
+    res.json({ ok: true, message: 'Đã xóa hợp đồng.' });
+  } catch (error) { next(error); }
 });
 
 router.post('/:id/files', can('contract.upload'), upload.single('file'), async (req, res, next) => {
