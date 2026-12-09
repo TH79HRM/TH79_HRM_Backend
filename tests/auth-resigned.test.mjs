@@ -285,3 +285,46 @@ test('Super Admin linked to resigned/deleted employee is not locked out unless u
   assert.equal(access.allowed, true);
   assert.equal(access.payslipOnly, false);
 });
+
+
+test('POST /login accepts a valid bcrypt password and rejects a wrong one (regression: passwordMatches was missing)', async () => {
+  const [{ default: express }, { default: bcrypt }, { createAuthRouter }, { createServer }] = await Promise.all([
+    import('express'),
+    import('bcryptjs'),
+    import('../src/routes/auth.js'),
+    import('node:http')
+  ]);
+  const user = { _id: 'u1', id: 1, username: 'admin', status: 'active', auth_version: 0, password_hash: await bcrypt.hash('Secret123', 4) };
+  const UsersModel = {
+    findOne: () => ({ lean: async () => ({ ...user }) }),
+    updateOne: async () => ({ matchedCount: 1 })
+  };
+  const router = createAuthRouter({
+    UsersModel,
+    jwtSecret: 'test-secret',
+    permissionSnapshotFn: async () => ({ user: { ...user }, roles: [], permissions: [], isSuperAdmin: false }),
+    auditFn: async () => {},
+    resolveUserAccessStateFn: async () => ({ allowed: true, payslipOnly: false })
+  });
+  const app = express();
+  app.use(express.json());
+  app.use('/', router);
+  const server = createServer(app);
+  await new Promise(resolve => server.listen(0, resolve));
+  try {
+    const post = password => fetch(`http://127.0.0.1:${server.address().port}/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ login: 'admin', password })
+    });
+    const ok = await post('Secret123');
+    assert.equal(ok.status, 200);
+    assert.equal((await ok.json()).user.username, 'admin');
+    const cookies = ok.headers.getSetCookie().join(';');
+    assert.match(cookies, /th79_token=/);
+    assert.match(cookies, /th79_refresh=/);
+    assert.equal((await post('wrong-pass')).status, 401);
+  } finally {
+    server.close();
+  }
+});

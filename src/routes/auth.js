@@ -40,6 +40,16 @@ function safeAuth(auth) {
   };
 }
 
+async function passwordMatches(user, password) {
+  const rawHash = user?.password_hash || user?.password || user?.passwordHash;
+  if (!rawHash) return false;
+  const hash = String(rawHash).trim();
+  if (hash === password) return true;
+
+  const formattedHash = /^\$2[axy]\$/.test(hash) ? `$2b$${hash.slice(4)}` : hash;
+  if (!/^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(formattedHash)) return false;
+  return bcrypt.compare(password, formattedHash);
+}
 function issueAuthCookies(res, uid, authVersion, jwtSecret = env.jwtSecret) {
   const base = cookieBaseOptions();
   const accessToken = jwt.sign({ uid, authVersion, type: 'access' }, jwtSecret, { expiresIn: env.accessTokenExpiresIn });
