@@ -17,6 +17,7 @@ import {
   resolveStandardWorkDays
 } from './payrollEngine.js';
 import { getEmployeeLeaveBalanceFromLedger } from './leavePolicyService.js';
+import { describePeriodBoardStatus } from './payrollEngine.js';
 import { enrichEmployees, employeeById } from './employeeService.js';
 import { nextId } from '../utils/id.js';
 import { idVariants } from '../utils/legacyId.js';
@@ -882,10 +883,12 @@ export async function buildMonthlyTimesheet({ month, year, branch_id = '', depar
     };
   });
 
+  const boardPeriod = await PayrollPeriods.findOne({ salary_month: m, salary_year: y }).lean();
   return {
     month: m,
     year: y,
     daysInMonth,
+    board_status: describePeriodBoardStatus(boardPeriod),
     standardWorkDays,
     calendarWorkDays,
     differsFromCalendar: stdInfo.differsFromCalendar,

@@ -7,7 +7,7 @@ import { audit } from '../services/auditService.js';
 import { employeeById, enrichEmployees } from '../services/employeeService.js';
 import { idVariants } from '../utils/legacyId.js';
 import { hydrateLegacyIds } from '../utils/legacySeedIdentity.js';
-import { ensureAttendanceDefaults, ensureYearHolidays, getEmployeeLeaveBalance, syncApprovedPaidLeaveToAttendance, vnNowParts } from '../services/attendanceService.js';
+import { ensureAttendanceDefaults, ensureYearHolidays, getEmployeeLeaveBalance, isAttendanceMonthLocked, syncApprovedPaidLeaveToAttendance, vnNowParts } from '../services/attendanceService.js';
 import {
   WORK_CONDITION_PRESETS,
   addManualLedgerAdjustment,
@@ -228,6 +228,29 @@ async function validateLeaveOrOtRules({ kind, employeeId, startDate, endDate, ho
   assertValid(yearHours + Number(hours) <= 300, `Tổng giờ OT năm ${yr} (${yearHours + Number(hours)}h) vượt giới hạn luật định 300 giờ/năm.`);
 }
 
+// Không cho tạo/sửa/duyệt/hủy đơn rơi vào tháng đã chốt công hoặc đã khóa cùng kỳ lương.
+async function assertMonthsUnlocked(...ranges) {
+  const months = new Set();
+  for (const [from, to] of ranges) {
+    if (!from) continue;
+    let [y, m] = String(from).slice(0, 7).split('-').map(Number);
+    const [endY, endM] = String(to || from).slice(0, 7).split('-').map(Number);
+    while (y < endY || (y === endY && m <= endM)) {
+      months.add(`${y}-${String(m).padStart(2, '0')}`);
+      m += 1;
+      if (m > 12) { m = 1; y += 1; }
+    }
+  }
+  for (const key of months) {
+    const [y, m] = key.split('-').map(Number);
+    if (await isAttendanceMonthLocked(m, y)) {
+      const err = new Error(`Bảng công tháng ${String(m).padStart(2, '0')}/${y} đã chốt hoặc đã khóa cùng kỳ lương. Hãy mở lại kỳ lương về Nháp trước khi tạo, sửa, duyệt hoặc hủy đơn của tháng này.`);
+      err.status = 409;
+      throw err;
+    }
+  }
+}
+
 router.post('/requests', async (req, res, next) => {
   try {
     await ensureAttendanceDefaults();
@@ -260,6 +283,8 @@ router.post('/requests', async (req, res, next) => {
       await validateLeaveOrOtRules({ kind, employeeId, startDate: start_date, endDate: end_date, hours: req.body.hours });
     }
 
+    await assertMonthsUnlocked([start_date, end_date]);
+
     const row = await createLeaveRequestWithLock({
       employee,
       kind,
@@ -279,6 +304,8 @@ router.post('/requests', async (req, res, next) => {
 router.post('/requests/:id/review', anyPermission('attendance.manage', 'employee.update'), async (req, res, next) => {
   try {
     const id = Number(req.params.id);
+    const target = await LeaveRequests.findOne({ id: { $in: idVariants(id) } }).lean();
+    if (target) await assertMonthsUnlocked([target.start_date, target.end_date]);
     const isSuperAdmin = Boolean(req.auth?.isSuperAdmin || Number(req.auth?.user?.is_super_admin) === 1);
     const updated = await reviewLeaveRequestWithLock({
       requestId: id,
@@ -311,6 +338,7 @@ router.post('/requests/:id/cancel', async (req, res, next) => {
       'Bạn không có quyền hủy đơn này.'
     );
     assertValid(['pending', 'approved'].includes(existing.status), 'Chỉ có thể hủy đơn đang chờ duyệt hoặc đã duyệt.');
+    await assertMonthsUnlocked([existing.start_date, existing.end_date]);
 
     await cancelLeaveRequestWithLock({
       requestId: id,
@@ -345,6 +373,7 @@ router.put('/requests/:id', async (req, res, next) => {
     assertValid(isValidDate(start_date), 'Ngày bắt đầu không hợp lệ.');
     assertValid(isValidDate(end_date), 'Ngày kết thúc không hợp lệ.');
     assertValid(start_date >= vnNowParts().dateStr, 'Không thể chọn ngày trong quá khứ.');
+    await assertMonthsUnlocked([existing.start_date, existing.end_date], [start_date, end_date]);
     assertValid(end_date >= start_date, 'Ngày kết thúc phải sau hoặc bằng ngày bắt đầu.');
 
     const types = hydrateLegacyIds('leave_types', await LeaveTypes.find({}).lean());
@@ -386,6 +415,7 @@ router.delete('/requests/:id', async (req, res, next) => {
     const canManage = hasPermission(req.auth, 'attendance.manage') || hasPermission(req.auth, 'employee.update');
     const currentEmpId = Number(req.auth?.user?.employee_id || 0);
     assertValid(canManage || (Number(existing.employee_id) === currentEmpId && existing.status === 'pending'), 'Bạn không có quyền xóa đơn này.');
+    await assertMonthsUnlocked([existing.start_date, existing.end_date]);
 
     await cancelLeaveRequestWithLock({
       requestId: id,

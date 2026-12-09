@@ -644,3 +644,123 @@ export function computeResignationUnusedLeavePayout({
     legal_basis: 'Khoản 3 Điều 113 BLLĐ 2019 · Khoản 3 Điều 67 NĐ 145/2020/NĐ-CP'
   };
 }
+
+/* ---------- Khóa/mở kỳ lương: ngày chốt công & trạng thái hai bảng ---------- */
+
+export function getLastDayOfMonth(month, year) {
+  const m = Number(month);
+  const y = Number(year);
+  const day = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return `${y}-${String(m).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function formatDmy(dateStr) {
+  const [y, m, d] = String(dateStr).split('-');
+  return `${d}/${m}/${y}`;
+}
+
+/** Chỉ cho chốt công khi đã tới (hoặc qua) ngày cuối cùng của tháng lương. */
+export function canLockAttendanceForPeriod(period = {}, todayDateStr = '') {
+  const lastDay = getLastDayOfMonth(period.salary_month, period.salary_year);
+  const allowed = String(todayDateStr || '') >= lastDay;
+  return {
+    allowed,
+    last_day_of_month: lastDay,
+    today: todayDateStr,
+    reason: allowed
+      ? null
+      : `Chưa đến ngày cuối tháng ${String(period.salary_month).padStart(2, '0')}/${period.salary_year}. Chỉ được chốt công từ ngày ${formatDmy(lastDay)} trở đi.`
+  };
+}
+
+/** Mở lại chỉ được lùi về trạng thái trước, không nhảy tới hoặc giữ nguyên. */
+export const ALLOWED_UNLOCK_TARGETS = Object.freeze({
+  attendance_locked: ['draft'],
+  calculated: ['attendance_locked', 'draft'],
+  approved: ['calculated', 'attendance_locked', 'draft'],
+  paid: ['calculated', 'attendance_locked', 'draft'],
+  closed: ['calculated', 'attendance_locked', 'draft']
+});
+
+export function buildUnlockStateReset(period = {}, targetStatus, { now = new Date(), actor = null, reason = null } = {}) {
+  const currentStatus = period.status || 'draft';
+  const valid = ALLOWED_UNLOCK_TARGETS[currentStatus] || [];
+  if (!valid.includes(targetStatus)) {
+    const err = new Error(
+      valid.length
+        ? `Không thể mở lại từ "${currentStatus}" về "${targetStatus}". Chỉ được lùi về: ${valid.join(', ')}.`
+        : `Kỳ lương đang ở trạng thái "${currentStatus}", không có gì để mở lại.`
+    );
+    err.status = 409;
+    throw err;
+  }
+  const clear = ['approved', 'paid', 'closed'];
+  if (targetStatus !== 'calculated') clear.push('calculated');
+  if (targetStatus === 'draft') clear.push('attendance_locked');
+  const clearedFields = [];
+  const updateSet = {
+    status: targetStatus,
+    reopen_count: Number(period.reopen_count || 0) + 1,
+    reopened_from_status: currentStatus,
+    last_unlocked_at: now,
+    last_unlocked_by: actor,
+    last_unlock_reason: reason,
+    updated_at: now
+  };
+  for (const key of clear) {
+    updateSet[`${key}_at`] = null;
+    updateSet[`${key}_by`] = null;
+    clearedFields.push(`${key}_at`, `${key}_by`);
+  }
+  return { updateSet, previousStatus: currentStatus, targetStatus, clearedFields };
+}
+
+const PAYROLL_BOARD_STAGE_LABEL = Object.freeze({
+  draft: 'Nháp',
+  attendance_locked: 'Chờ tính lương',
+  calculated: 'Đã tính, chờ duyệt'
+});
+
+/** Trạng thái rõ ràng của Bảng công và Bảng lương cho một kỳ lương (period có thể null). */
+export function describePeriodBoardStatus(period) {
+  if (!period) {
+    return {
+      period_status: 'none',
+      attendance_board_status: 'open',
+      attendance_board_label: 'Bảng công: Đang mở',
+      payroll_board_status: 'none',
+      payroll_board_label: 'Bảng lương: Chưa tạo kỳ',
+      is_reopened: false,
+      reopen_count: 0,
+      reopened_from_status: null,
+      last_unlocked_at: null,
+      last_unlocked_by: null,
+      last_unlock_reason: null,
+      allowed_unlock_targets: []
+    };
+  }
+  const status = period.status || 'draft';
+  const openStage = Object.prototype.hasOwnProperty.call(PAYROLL_BOARD_STAGE_LABEL, status);
+  const isReopened = Boolean(period.last_unlocked_at) && openStage;
+  const openState = isReopened ? 'reopened' : 'open';
+  const openWord = isReopened ? 'Đang mở lại' : 'Đang mở';
+  const lockedPayroll = {
+    approved: 'Bảng lương: Đã duyệt & khóa',
+    paid: 'Bảng lương: Đã chi trả & khóa',
+    closed: 'Bảng lương: Đã đóng kỳ'
+  };
+  return {
+    period_status: status,
+    attendance_board_status: status === 'draft' ? openState : 'locked',
+    attendance_board_label: status === 'draft' ? `Bảng công: ${openWord}` : 'Bảng công: Đã chốt & khóa',
+    payroll_board_status: openStage ? openState : 'locked',
+    payroll_board_label: openStage ? `Bảng lương: ${openWord} (${PAYROLL_BOARD_STAGE_LABEL[status]})` : (lockedPayroll[status] || 'Bảng lương: Đã khóa'),
+    is_reopened: isReopened,
+    reopen_count: Number(period.reopen_count || 0),
+    reopened_from_status: period.reopened_from_status || null,
+    last_unlocked_at: period.last_unlocked_at || null,
+    last_unlocked_by: period.last_unlocked_by || null,
+    last_unlock_reason: period.last_unlock_reason || null,
+    allowed_unlock_targets: ALLOWED_UNLOCK_TARGETS[status] ? [...ALLOWED_UNLOCK_TARGETS[status]] : []
+  };
+}

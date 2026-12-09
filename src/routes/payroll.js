@@ -20,7 +20,7 @@ import { getLookupMaps } from '../services/lookupCache.js';
 import { hasPermission } from '../services/permissionService.js';
 import { getByLegacyId, idVariants } from '../utils/legacyId.js';
 import { hydrateLegacyId } from '../utils/legacySeedIdentity.js';
-import { buildMonthlyTimesheet } from '../services/attendanceService.js';
+import { buildMonthlyTimesheet, vnNowParts } from '../services/attendanceService.js';
 import { assertValid, isValidDate, isValidNumber } from '../utils/validation.js';
 import { canFeedbackPayslip, formatBankTransferCsv, validateProofDataUrl } from '../services/essHelpers.js';
 import {
@@ -37,7 +37,11 @@ import {
   validateAndBuildAdjustmentLogs,
   nonNegative,
   positive,
-  roundMoney
+  roundMoney,
+  canLockAttendanceForPeriod,
+  buildUnlockStateReset,
+  describePeriodBoardStatus,
+  ALLOWED_UNLOCK_TARGETS
 } from '../services/payrollEngine.js';
 import { getEmployeeLeaveBalanceFromLedger } from '../services/leavePolicyService.js';
 
@@ -49,7 +53,7 @@ const UNLOCKABLE_PERIOD_STATUSES = ['attendance_locked', 'calculated', 'approved
 const PUBLISHED_PERIOD_STATUSES = ['approved', 'paid', 'closed'];
 
 const ALLOWED_TRANSITIONS = Object.freeze({
-  draft: ['calculated'],
+  draft: [], // phải chốt công (lock-attendance) trước, không nhảy thẳng sang calculated
   attendance_locked: ['calculated'],
   calculated: ['approved'],
   approved: ['paid', 'closed'],
@@ -142,9 +146,14 @@ function formatPeriodSummary(period, summary = null, settings = null) {
     month: period.salary_month,
     year: period.salary_year
   });
+  const lockCheck = canLockAttendanceForPeriod(period, vnNowParts().dateStr);
   return {
     ...period,
     ...stats,
+    ...describePeriodBoardStatus(period),
+    last_day_of_month: lockCheck.last_day_of_month,
+    can_lock_attendance_by_date: lockCheck.allowed,
+    lock_attendance_blocked_reason: lockCheck.reason,
     standard_work_days: stdInfo.standardWorkDays,
     calendar_work_days: stdInfo.calendarWorkDays,
     differs_from_calendar: stdInfo.differsFromCalendar,
@@ -570,6 +579,15 @@ router.post('/periods/:id/lock-attendance', can('payroll.manage'), async (req, r
       });
     }
 
+    const lockCheck = canLockAttendanceForPeriod(period, vnNowParts().dateStr);
+    if (!lockCheck.allowed) {
+      return res.status(409).json({
+        message: lockCheck.reason,
+        last_day_of_month: lockCheck.last_day_of_month,
+        today: lockCheck.today
+      });
+    }
+
     const now = new Date();
     const actor = actorLabel(req);
     const update = {
@@ -663,20 +681,11 @@ router.post('/periods/:id/unlock', can('payroll.manage'), async (req, res, next)
       return res.status(409).json({ message: 'Kỳ lương đang ở trạng thái nháp, không cần mở khóa.' });
     }
 
-    const targetStatus = req.body?.target_status === 'draft' ? 'draft' : 'calculated';
+    const validTargets = ALLOWED_UNLOCK_TARGETS[currentStatus] || [];
+    const targetStatus = String(req.body?.target_status || validTargets[0] || '').trim();
     const now = new Date();
     const actor = actorLabel(req);
-    const update = {
-      status: targetStatus,
-      last_unlocked_at: now,
-      last_unlocked_by: actor,
-      last_unlock_reason: reason,
-      updated_at: now
-    };
-    if (targetStatus === 'draft') {
-      update.attendance_locked_at = null;
-      update.attendance_locked_by = null;
-    }
+    const { updateSet: update, clearedFields } = buildUnlockStateReset(period, targetStatus, { now, actor, reason });
 
     await PayrollPeriods.updateOne({ _id: period._id }, { $set: update });
     await audit(req, {
@@ -688,10 +697,15 @@ router.post('/periods/:id/unlock', can('payroll.manage'), async (req, res, next)
       oldValues: {
         status: currentStatus,
         attendance_locked_at: period.attendance_locked_at || null,
-        approved_at: period.approved_at || null
+        calculated_at: period.calculated_at || null,
+        approved_at: period.approved_at || null,
+        paid_at: period.paid_at || null,
+        closed_at: period.closed_at || null
       },
       newValues: {
         status: targetStatus,
+        reopen_count: update.reopen_count,
+        cleared_fields: clearedFields,
         reason,
         unlocked_by: actor,
         unlocked_at: now
