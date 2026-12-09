@@ -431,7 +431,7 @@ router.put('/:id', can('employee.update'), async (req, res) => {
     updateOps.$unset = { resigned_at: 1 };
   }
   await Employees.updateOne({ _id: old._id }, updateOps);
-  if (d.email && d.email !== String(old.email || '').trim().toLowerCase()) {
+  if (d.email) {
     const linkedUsers = await Users.find({ employee_id: { $in: idVariants(old.id) } }).lean();
     for (const lu of linkedUsers) {
       const clash = await Users.findOne({ _id: { $ne: lu._id }, email: new RegExp(`^${d.email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }).lean();

@@ -609,7 +609,7 @@ router.put('/users/:id', can('user.manage'), async (req, res, next) => {
     }
 
     await Users.updateOne({ _id: target._id }, { $set: set });
-    if (set.employee_id && email && email.toLowerCase() !== String(target.email || '').trim().toLowerCase()) {
+    if (set.employee_id && email) {
       await Employees.updateOne(
         { id: { $in: idVariants(set.employee_id) } },
         { $set: { email: email.toLowerCase(), updated_at: new Date() } }

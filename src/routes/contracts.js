@@ -3,7 +3,8 @@ import mongoose from 'mongoose';
 import multer from 'multer';
 import fs from 'fs';
 import path from 'path';
-import { EmployeeContracts, EmployeeContractFiles, ContractTypes, Employees } from '../models/raw.js';
+import { EmployeeContracts, EmployeeContractFiles, EmployeeStatusHistory, ContractTypes, Employees } from '../models/raw.js';
+import { vnNowParts } from '../services/attendanceService.js';
 import { can } from '../middleware/auth.js';
 import { nextId } from '../utils/id.js';
 import { idVariants } from '../utils/legacyId.js';
@@ -97,6 +98,36 @@ async function validateContractPayload(body, { existing = null } = {}) {
   };
 }
 
+function isContractRenewable(contract, todayStr) {
+  if (!contract || contract.renewed_to_contract_id) return false;
+  if (contract.status === 'expired') return true;
+  if (contract.status === 'active' && contract.end_date && todayStr >= String(contract.end_date).slice(0, 10)) return true;
+  return false;
+}
+
+function isOfficialContractType(ct) {
+  const hay = `${ct?.contract_type_code || ''} ${ct?.contract_type_name || ''}`.toLowerCase();
+  return !/probation|thử việc|thu viec/.test(hay);
+}
+
+async function promoteEmployeeIfOfficialContract(employeeId, contract, ct, now) {
+  if (!contract || contract.status !== 'active' || !isOfficialContractType(ct)) return;
+  const emp = await employeeById(employeeId);
+  if (!emp || emp.employment_status !== 'probation') return;
+  await Employees.updateOne(
+    { _id: emp._id },
+    { $set: { employment_status: 'active', contract_status_id: 1, updated_at: now } }
+  );
+  await EmployeeStatusHistory.create({
+    id: await nextId('employee_status_history'),
+    employee_id: Number(emp.id),
+    old_status: 'probation',
+    new_status: 'active',
+    effective_date: contract.start_date || vnNowParts(now).dateStr,
+    reason: `Ký hợp đồng lao động chính thức (${contract.contract_no || '#' + contract.id})`
+  });
+}
+
 router.get('/types', can('contract.view'), async (req, res, next) => {
   try {
     res.json({ items: await getHydratedContractTypes(true) });
@@ -110,13 +141,15 @@ router.get('/', can('contract.view'), async (req, res, next) => {
       getHydratedContractTypes(false)
     ]);
     const emps = await enrichEmployees(await Employees.find({ id: { $in: rows.map(x => x.employee_id) } }).lean());
+    const todayStr = vnNowParts().dateStr;
     const em = new Map(emps.map(x => [Number(x.id), x]));
     const tm = new Map(types.map(x => [Number(x.id), x]));
     res.json({
       items: rows.map(x => ({
         ...x,
         employee: em.get(Number(x.employee_id)),
-        contract_type_name: tm.get(Number(x.contract_type_id))?.contract_type_name || ''
+        contract_type_name: tm.get(Number(x.contract_type_id))?.contract_type_name || '',
+        can_renew: isContractRenewable(x, todayStr)
       }))
     });
   } catch (error) { next(error); }
@@ -137,6 +170,8 @@ router.post('/', can('contract.manage'), async (req, res, next) => {
       updated_at: new Date()
     };
     await EmployeeContracts.create(row);
+    const ct = await resolveContractType(row.contract_type_id);
+    await promoteEmployeeIfOfficialContract(row.employee_id, row, ct, row.created_at);
     await audit(req, { module: 'contracts', action: 'create', recordType: 'contract', recordId: id, employeeId: row.employee_id, description: `Tạo hợp đồng ${row.contract_no || '#' + id}`, newValues: row });
     res.status(201).json({ id, item: row });
   } catch (error) { next(error); }
@@ -150,6 +185,8 @@ router.put('/:id', can('contract.manage'), async (req, res, next) => {
     const now = new Date();
     await EmployeeContracts.updateOne({ _id: existing._id }, { $set: { ...fields, updated_at: now } });
     const updated = await EmployeeContracts.findById(existing._id).lean();
+    const ct = await resolveContractType(updated.contract_type_id);
+    await promoteEmployeeIfOfficialContract(updated.employee_id, updated, ct, now);
     await audit(req, {
       module: 'contracts',
       action: 'update',
@@ -168,6 +205,14 @@ router.post('/:id/renew', can('contract.manage'), async (req, res, next) => {
   try {
     const existing = await findContract(req.params.id);
     if (!existing) return res.status(404).json({ message: 'Không tìm thấy hợp đồng cần gia hạn.' });
+    const todayStr = vnNowParts().dateStr;
+    if (!isContractRenewable(existing, todayStr)) {
+      return res.status(409).json({
+        message: existing.renewed_to_contract_id
+          ? 'Hợp đồng này đã được gia hạn trước đó.'
+          : 'Chỉ được gia hạn khi hợp đồng đã hết hạn (hoặc đã tới ngày kết thúc).'
+      });
+    }
     const fields = await validateContractPayload(
       {
         ...req.body,
@@ -190,7 +235,13 @@ router.post('/:id/renew', can('contract.manage'), async (req, res, next) => {
       updated_at: now
     };
     await EmployeeContracts.create(renewedRow);
-    if (existing.status === 'active' || existing.status === 'draft') {
+    const ct = await resolveContractType(renewedRow.contract_type_id);
+    await promoteEmployeeIfOfficialContract(renewedRow.employee_id, renewedRow, ct, now);
+    await EmployeeContracts.updateOne(
+      { _id: existing._id },
+      { $set: { status: 'expired', renewed_to_contract_id: newId, updated_at: now } }
+    );
+    if (false) {
       await EmployeeContracts.updateOne(
         { _id: existing._id },
         { $set: { status: 'expired', renewed_to_contract_id: newId, updated_at: now } }
