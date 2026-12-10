@@ -4,9 +4,9 @@ import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import compression from 'compression';
 import morgan from 'morgan';
-import rateLimit from 'express-rate-limit';
 import { env } from './config/env.js';
 import { requireAuth } from './middleware/auth.js';
+import { apiRateLimiter, authRateLimiter, loginRateLimiter } from './middleware/rateLimit.js';
 import authRoutes from './routes/auth.js';
 import dashboardRoutes from './routes/dashboard.js';
 import employeeRoutes from './routes/employees.js';
@@ -22,28 +22,67 @@ import assistantRoutes from './routes/assistant.js';
 import selfServiceRoutes from './routes/selfService.js';
 import profileRoutes from './routes/profile.js';
 import storageRoutes from './routes/storage.js';
+import attendanceRoutes from './routes/attendance.js';
+import leaveRoutes from './routes/leave.js';
 import { notFound, errorHandler } from './middleware/error.js';
 
 const app = express();
 app.set('trust proxy', env.trustProxy);
 
 const allowedOrigins = new Set(env.clientUrls);
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const corsOptions = {
   credentials: true,
   origin(origin, callback) {
     // Requests without Origin are allowed for health checks, curl, PM2, etc.
     if (!origin || allowedOrigins.has(origin)) return callback(null, true);
-    return callback(new Error(`CORS: origin không được phép: ${origin}`));
+    const err = new Error(`CORS: origin không được phép: ${origin}`);
+    err.status = 403;
+    return callback(err);
   }
 };
 
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(cors(corsOptions));
 app.options(/.*/, cors(corsOptions));
+app.use('/api', (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  next();
+});
+app.use('/api', apiRateLimiter);
 app.use(compression());
 app.use(cookieParser());
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true }));
+app.use('/api', (req, res, next) => {
+  if (!STATE_CHANGING_METHODS.has(req.method)) return next();
+  const origin = req.get('origin');
+  if (origin) {
+    if (!allowedOrigins.has(origin)) {
+      return res.status(403).json({ message: 'Yêu cầu bị từ chối do nguồn gốc (Origin) không hợp lệ.' });
+    }
+    return next();
+  }
+  const referer = req.get('referer');
+  if (referer) {
+    try {
+      const refOrigin = new URL(referer).origin;
+      if (!allowedOrigins.has(refOrigin)) {
+        return res.status(403).json({ message: 'Yêu cầu bị từ chối do nguồn gốc (Referer) không hợp lệ.' });
+      }
+      return next();
+    } catch {
+      return res.status(403).json({ message: 'Yêu cầu bị từ chối do Referer không hợp lệ.' });
+    }
+  }
+  if (req.get('sec-fetch-site') === 'cross-site') {
+    return res.status(403).json({ message: 'Yêu cầu cross-site không được phép.' });
+  }
+  return next();
+});
+app.use('/api/auth/login', loginRateLimiter);
 app.use(morgan(env.nodeEnv === 'production' ? 'combined' : 'dev'));
 
 app.get('/', (req, res) => res.json({
@@ -61,8 +100,13 @@ app.get('/api/health', (req, res) => res.json({
   storage: { provider: 'cloudinary', configured: env.cloudinaryConfigured }
 }));
 
-app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 120 }), authRoutes);
-app.use('/api', requireAuth);
+app.use('/api/auth', authRateLimiter, authRoutes);
+app.use('/api', requireAuth, (req, res, next) => {
+  if (req.auth?.user?.must_change_password) {
+    return res.status(403).json({ message: 'Hãy đổi mật khẩu trước khi tiếp tục sử dụng hệ thống.' });
+  }
+  next();
+});
 app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/employees', employeeRoutes);
 app.use('/api/documents', documentRoutes);
@@ -77,6 +121,8 @@ app.use('/api/assistant', assistantRoutes);
 app.use('/api/self-service', selfServiceRoutes);
 app.use('/api/profile', profileRoutes);
 app.use('/api/storage', storageRoutes);
+app.use('/api/attendance', attendanceRoutes);
+app.use('/api/leave', leaveRoutes);
 
 app.use(notFound);
 app.use(errorHandler);

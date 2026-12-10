@@ -1,5 +1,6 @@
 import { Branches, Departments, Positions } from '../models/raw.js';
 import { recoveredLegacyId } from '../utils/legacySeedIdentity.js';
+import { invalidateLookupCache } from './lookupCache.js';
 
 const configs = [
   { collection: 'branches', Model: Branches, codeKey: 'branch_code' },
@@ -99,6 +100,7 @@ export async function ensureOrganizationIds({ force = false } = {}) {
     for (const config of configs) result.push(await repairCollection(config));
     const changed = result.reduce((sum, x) => sum + x.changed, 0);
     if (changed) {
+      invalidateLookupCache(['branches', 'departments', 'positions']);
       console.log(`[organization] Đã chuẩn hóa ${changed} ID cơ cấu tổ chức để tránh trùng liên kết.`);
     }
     return result;

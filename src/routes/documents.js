@@ -2,21 +2,26 @@ import { Router } from 'express';
 import multer from 'multer';
 import fs from 'fs';
 import path from 'path';
-import { EmployeeDocuments, EmployeeDocumentFiles, EmployeeDocumentReviews } from '../models/raw.js';
+import { EmployeeDocuments, EmployeeDocumentFiles, EmployeeDocumentReviews, DocumentTypes, Employees } from '../models/raw.js';
 import { can, anyPermission } from '../middleware/auth.js';
 import { nextId } from '../utils/id.js';
 import { idVariants } from '../utils/legacyId.js';
 import { hydrateLegacyId } from '../utils/legacySeedIdentity.js';
 import { audit } from '../services/auditService.js';
+import { employeeById } from '../services/employeeService.js';
+import { getLookupRows } from '../services/lookupCache.js';
 import { env } from '../config/env.js';
+import { assertValid, isValidDate } from '../utils/validation.js';
 import {
-  cloudinaryAssetFields,
-  cloudinaryFolder,
-  destroyCloudinaryAsset,
   privateAssetUrl,
-  sanitizeAssetPart,
-  uploadBuffer
+  sanitizeAssetPart
 } from '../services/cloudinaryService.js';
+import {
+  deleteStoredAsset,
+  isAllowedUploadFile,
+  streamGridFsFile,
+  uploadBufferToStorage
+} from '../services/gridfsStorage.js';
 
 const router = Router();
 const legacyDir = path.resolve(process.cwd(), env.uploadDir);
@@ -24,8 +29,7 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 15 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    const allowed = /^(image\/(png|jpeg|webp)|application\/pdf)$/.test(file.mimetype);
-    if (allowed) return cb(null, true);
+    if (isAllowedUploadFile(file, { allowPdf: true })) return cb(null, true);
     const error = new Error('Chỉ hỗ trợ PDF, PNG, JPG/JPEG hoặc WEBP.');
     error.status = 415;
     return cb(error);
@@ -34,11 +38,26 @@ const upload = multer({
 
 router.post('/upload', can('document.upload'), upload.single('file'), async (req, res, next) => {
   try {
-    const employeeId = Number(req.body.employee_id);
-    const typeId = Number(req.body.document_type_id);
-    if (!employeeId || !typeId || !req.file) {
-      return res.status(400).json({ message: 'Thiếu nhân viên, loại hồ sơ hoặc tệp PDF/ảnh.' });
+    assertValid(req.body.employee_id && req.body.document_type_id && req.file, 'Thiếu nhân viên, loại hồ sơ hoặc tệp PDF/ảnh.');
+    const employee = await employeeById(req.body.employee_id);
+    assertValid(employee, 'Không tìm thấy nhân viên.');
+    let employeeId = Number(employee.id);
+    if (!Number.isSafeInteger(employeeId) || employeeId <= 0) {
+      employeeId = await nextId('employees');
+      await Employees.updateOne({ _id: employee._id }, { $set: { id: employeeId, updated_at: new Date() } });
     }
+
+    const rawTypeId = String(req.body.document_type_id).trim();
+    const docTypes = await getLookupRows('document_types');
+    const docType = docTypes.find(t =>
+      (Number.isFinite(Number(rawTypeId)) && Number(t.id) === Number(rawTypeId)) ||
+      String(t._id) === rawTypeId
+    );
+    assertValid(docType && (docType.status === 'active' || !docType.status), 'Loại hồ sơ không hợp lệ.');
+    const typeId = Number(docType.id);
+    assertValid(Number.isSafeInteger(typeId) && typeId > 0, 'Loại hồ sơ không hợp lệ.');
+    if(req.body.expiry_date)assertValid(isValidDate(String(req.body.expiry_date).slice(0,10)),'Ngày hết hạn hồ sơ không hợp lệ.');
+    if(req.body.note!==undefined)assertValid(String(req.body.note).length<=2000,'Ghi chú hồ sơ không được vượt quá 2.000 ký tự.');
 
     let rawDoc = await EmployeeDocuments.findOne({
       employee_id: { $in: idVariants(employeeId) },
@@ -70,16 +89,17 @@ router.post('/upload', can('document.upload'), upload.single('file'), async (req
 
     const id = await nextId('employee_document_files');
     const originalBase = sanitizeAssetPart(path.parse(req.file.originalname).name, 'document');
-    const result = await uploadBuffer(req.file.buffer, {
+    const stored = await uploadBufferToStorage(req.file.buffer, {
       resourceType: 'image', // Cloudinary hỗ trợ PDF dưới resource_type=image, ảnh scan cũng dùng image.
       deliveryType: 'authenticated',
-      folder: cloudinaryFolder('employee-documents', `employee-${employeeId}`),
+      folder: `${env.cloudinaryFolder}/employee-documents/employee-${employeeId}`,
       publicId: `doc-${typeId}-${id}-${originalBase}-${Date.now()}`,
+      originalName: req.file.originalname,
+      mimeType: req.file.mimetype,
       context: `employee_id=${employeeId}|document_type_id=${typeId}|file_id=${id}`,
       tags: ['th79-hrm', 'employee-document']
     });
 
-    const cloud = cloudinaryAssetFields(result, { deliveryType: 'authenticated' });
     await EmployeeDocumentFiles.create({
       id,
       employee_document_id: doc.id,
@@ -87,7 +107,7 @@ router.post('/upload', can('document.upload'), upload.single('file'), async (req
       file_path: null,
       mime_type: req.file.mimetype,
       file_size: req.file.size,
-      ...cloud,
+      ...stored.fields,
       uploaded_by: req.auth.user.id,
       created_at: new Date()
     });
@@ -107,16 +127,16 @@ router.post('/upload', can('document.upload'), upload.single('file'), async (req
       recordType: 'employee_document_file',
       recordId: id,
       employeeId,
-      description: `Tải hồ sơ nhân viên lên Cloudinary: ${req.file.originalname}`
+      description: `Tải hồ sơ nhân viên: ${req.file.originalname}`
     });
 
     return res.status(201).json({
       ok: true,
       id,
       employeeDocumentId: Number(doc.id),
-      storageProvider: 'cloudinary',
+      storageProvider: stored.provider,
       protected: true,
-      message: 'Tải hồ sơ lên Cloudinary thành công.'
+      message: 'Tải hồ sơ lên thành công.'
     });
   } catch (error) { next(error); }
 });
@@ -125,6 +145,15 @@ router.get('/file/:id', anyPermission('document.view', 'employee.view'), async (
   try {
     const file = await EmployeeDocumentFiles.findOne({ id: Number(req.params.id) }).lean();
     if (!file) return res.status(404).json({ message: 'Không tìm thấy tệp.' });
+
+    if (file.storage_provider === 'gridfs' && file.gridfs_file_id) {
+      return streamGridFsFile(res, {
+        fileId: file.gridfs_file_id,
+        mimeType: file.mime_type,
+        originalName: file.original_name,
+        attachment: String(req.query.download || '') === '1'
+      });
+    }
 
     if (file.storage_provider === 'cloudinary' && file.cloudinary_public_id) {
       const url = privateAssetUrl({
@@ -151,10 +180,14 @@ router.get('/file/:id', anyPermission('document.view', 'employee.view'), async (
   } catch (error) { next(error); }
 });
 
-router.post('/review', can('document.view'), async (req, res) => {
+router.post('/review', anyPermission('document.upload', 'employee.update'), async (req, res) => {
   const docId = Number(req.body.employee_document_id);
-  const status = String(req.body.status || 'pending');
-  await EmployeeDocuments.updateOne({ id: docId }, { $set: { verification_status: status, updated_at: new Date() } });
+  const status = String(req.body.status || '');
+  assertValid(Number.isSafeInteger(docId)&&docId>0,'Mã hồ sơ không hợp lệ.');
+  assertValid(['pending','verified','rejected','approved'].includes(status),'Trạng thái xác minh hồ sơ không hợp lệ.');
+  assertValid(await EmployeeDocuments.findOne({id:{$in:idVariants(docId)}}).lean(),'Không tìm thấy hồ sơ cần xác minh.');
+  if(req.body.note!==undefined)assertValid(typeof req.body.note==='string'&&req.body.note.length<=2000,'Ghi chú xác minh không được vượt quá 2.000 ký tự.');
+  await EmployeeDocuments.updateOne({ id: { $in: idVariants(docId) } }, { $set: { verification_status: status, updated_at: new Date() } });
   await EmployeeDocumentReviews.create({
     id: await nextId('employee_document_reviews'),
     employee_document_id: docId,
@@ -173,12 +206,8 @@ router.delete('/file/:id', can('document.delete'), async (req, res, next) => {
     const file = await EmployeeDocumentFiles.findOne({ id: Number(req.params.id) }).lean();
     if (!file) return res.status(404).json({ message: 'Không tìm thấy tệp.' });
 
-    if (file.storage_provider === 'cloudinary' && file.cloudinary_public_id) {
-      await destroyCloudinaryAsset({
-        publicId: file.cloudinary_public_id,
-        resourceType: file.cloudinary_resource_type || 'image',
-        deliveryType: file.cloudinary_delivery_type || 'authenticated'
-      });
+    if ((file.storage_provider === 'cloudinary' && file.cloudinary_public_id) || (file.storage_provider === 'gridfs' && file.gridfs_file_id)) {
+      await deleteStoredAsset(file);
     } else if (file.file_path) {
       const p = path.join(legacyDir, path.basename(file.file_path));
       if (fs.existsSync(p)) fs.unlinkSync(p);
