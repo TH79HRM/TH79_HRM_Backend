@@ -4,7 +4,7 @@ import * as XLSX from 'xlsx';
 import {
   Employees, Branches, Departments, Positions, ContractStatuses,
   EmployeeDocuments, EmployeeDocumentFiles, EmployeeDocumentReviews, DocumentTypes,
-  EmployeeContracts, EmployeeContractFiles, ContractTypes, EmployeeStatusHistory, SalaryProfiles, EmployeeDecisions
+  EmployeeContracts, EmployeeContractFiles, ContractTypes, EmployeeStatusHistory, SalaryProfiles, EmployeeDecisions, Users
 } from '../models/raw.js';
 import { can } from '../middleware/auth.js';
 import { enrichEmployees, employeeById } from '../services/employeeService.js';
@@ -434,7 +434,7 @@ router.put('/:id', can('employee.update'), async (req, res) => {
   if (d.email) {
     const linkedUsers = await Users.find({ employee_id: { $in: idVariants(old.id) } }).lean();
     for (const lu of linkedUsers) {
-      const clash = await Users.findOne({ _id: { $ne: lu._id }, email: new RegExp(`^${d.email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }).lean();
+      const clash = await Users.findOne({ _id: { $ne: lu._id }, email: new RegExp(`^${escapeRegex(d.email)}$`, 'i') }).lean();
       if (!clash) {
         await Users.updateOne({ _id: lu._id }, { $set: { email: d.email, updated_at: now } });
       }
